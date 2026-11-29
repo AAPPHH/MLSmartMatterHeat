@@ -107,7 +107,8 @@ impl Dump {
         feeds.sort_by_key(|f| f.0);
         let weather = table(dir, "weather.csv").iter().map(|r| (r[0].parse().unwrap(), [num(&r[3]), num(&r[4]), num(&r[5])])).collect();
         let answers = table(dir, "labels.csv").iter().filter(|r| r[2] == "window" && (r[5] == "yes" || r[5] == "no")).map(|r| (r[0].parse().unwrap(), r[1].clone(), r[5] == "yes")).collect();
-        let bundle = Bundle::load(&std::env::var("HEATD_AIRWIN_BUNDLE").map_or(dir.to_path_buf(), PathBuf::from)).unwrap();
+        let mut bundle = Bundle::load(&std::env::var("HEATD_AIRWIN_BUNDLE").map_or(dir.to_path_buf(), PathBuf::from)).unwrap();
+        tune_bundle(&mut bundle);
         let spans = |key: &str| std::env::var(key).ok().map(|p| csv_lines(&std::fs::read_to_string(p).expect("span csv")).iter().skip(1).map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap())).collect::<Vec<(i64, i64)>>());
         let (away, fresh) = (spans("HEATD_AIRWIN_AWAY").unwrap_or_default(), spans("HEATD_AIRWIN_FRESH"));
         Self { config, feeds, weather, answers, air_temp, trv_temp, bundle, away, fresh }
@@ -271,6 +272,23 @@ fn dump_dir() -> PathBuf {
     PathBuf::from(std::env::var("HEATD_AIRWIN_DUMP").expect("HEATD_AIRWIN_DUMP"))
 }
 
+fn tune_bundle(bundle: &mut Bundle) {
+    for pair in std::env::var("HEATD_AIRWIN_SET").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').expect("key=value");
+        let v = value.parse::<f64>().expect("number");
+        match key {
+            "th_house" => { bundle.thresholds.insert("house".into(), v); }
+            "th_room_scale" => { for (k, t) in bundle.thresholds.iter_mut() { if k != "house" { *t *= v; } } }
+            "house_clip" => bundle.house_clip = v,
+            "veto_pad_min" => bundle.veto_pad_min = v as i64,
+            k if k.starts_with("thmin_") => { if let Some(t) = bundle.thresholds.get_mut(&k[6..]) { *t = t.max(v); } }
+            k if k.starts_with("ths_") => { if let Some(t) = bundle.thresholds.get_mut(&k[4..]) { *t *= v; } }
+            k if k.starts_with("th_") => { bundle.thresholds.insert(k[3..].into(), v); }
+            _ => {}
+        }
+    }
+}
+
 fn config_for(dump: &Dump, legacy: bool) -> Config {
     let mut config = dump.config.clone();
     let shadow = std::env::var("HEATD_AIRWIN_SHADOW").is_ok();
@@ -335,6 +353,12 @@ fn config_for(dump: &Dump, legacy: bool) -> Config {
             "outlier_share" => f.physics.outlier_share = v,
             "outlier_scale" => f.physics.outlier_scale = v,
             "pulse_air" => f.physics.pulse_air_llr = v,
+            "hold_min" => config.window.hold_min = v,
+            "rearm_min" => config.window.rearm_min = v,
+            "room_z" => config.window.room_z = v,
+            "setpoint_guard_min" => config.window.setpoint_guard_min = v,
+            "house_clip" | "veto_pad_min" => {}
+            k if k.starts_with("th_") || k.starts_with("ths_") || k.starts_with("thmin_") => {}
             other => panic!("unknown override {other}"),
         }
     }
