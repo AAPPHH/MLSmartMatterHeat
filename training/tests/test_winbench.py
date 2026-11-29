@@ -1,4 +1,6 @@
-from heattrain.winbench import CONFIG, MIN, Episodes, Scorer, fidelity, merge, subtract
+import json
+
+from heattrain.winbench import CONFIG, MIN, Episodes, Replays, Scorer, fidelity, merge, subtract
 
 H = 60 * MIN
 
@@ -49,3 +51,36 @@ def test_fidelity_matches_by_start_within_tolerance():
     out = fidelity(live, replay, 5, ["bad", "kueche"], 0)
     assert out["all"]["matched"] == 1 and out["all"]["live"] == 3 and out["all"]["replay"] == 2
     assert out["kueche"]["recall"] == 0.0
+
+
+def test_since_clips_episodes_absences_and_labels():
+    eps = Episodes([ep("bad", 150, 170), ep("bad", 510, 530), ep("kueche", 600, 620)], 1000 * MIN)
+    s = scorer().run(eps, since=450 * MIN)["splits"]["all"]
+    assert s["false_in_absence"] == 0 and s["absence_hours"] == 0
+    assert s["neg_total"] == 1 and s["neg_hit"] == 1
+    assert s["pos_total"] == 2 and s["opens"] == 2
+
+
+class FakeLake:
+    def __init__(self, rows):
+        self.rows_ = rows
+
+    def view(self, name):
+        return name
+
+    def rows(self, sql):
+        return self.rows_
+
+
+def test_live_closes_unclosed_open_on_reopen_and_startup():
+    rows = [
+        (10 * MIN, "window_open", json.dumps({"room": "bad", "source": "auto"})),
+        (20 * MIN, "window_open", json.dumps({"room": "bad", "source": "auto"})),
+        (30 * MIN, "startup", None),
+        (40 * MIN, "window_open", json.dumps({"room": "kueche", "source": "auto"})),
+        (50 * MIN, "window_close", json.dumps({"room": "kueche", "source": "auto"})),
+    ]
+    r = object.__new__(Replays)
+    r.lo, r.hi = 0, 100 * MIN
+    got = r.live(FakeLake(rows), {"kind": "live"}).rows
+    assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in got] == [("bad", 10, 20), ("bad", 20, 30), ("kueche", 40, 50)]

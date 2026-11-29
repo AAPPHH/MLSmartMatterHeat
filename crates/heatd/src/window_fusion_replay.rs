@@ -66,6 +66,7 @@ struct Dump {
     trv_temp: Series,
     bundle: Bundle,
     away: Vec<(i64, i64)>,
+    fresh: Option<Vec<(i64, i64)>>,
 }
 
 fn num(s: &str) -> f64 {
@@ -107,8 +108,9 @@ impl Dump {
         let weather = table(dir, "weather.csv").iter().map(|r| (r[0].parse().unwrap(), [num(&r[3]), num(&r[4]), num(&r[5])])).collect();
         let answers = table(dir, "labels.csv").iter().filter(|r| r[2] == "window" && (r[5] == "yes" || r[5] == "no")).map(|r| (r[0].parse().unwrap(), r[1].clone(), r[5] == "yes")).collect();
         let bundle = Bundle::load(&std::env::var("HEATD_AIRWIN_BUNDLE").map_or(dir.to_path_buf(), PathBuf::from)).unwrap();
-        let away = std::env::var("HEATD_AIRWIN_AWAY").map(|p| csv_lines(&std::fs::read_to_string(p).expect("away csv")).iter().skip(1).map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap())).collect()).unwrap_or_default();
-        Self { config, feeds, weather, answers, air_temp, trv_temp, bundle, away }
+        let spans = |key: &str| std::env::var(key).ok().map(|p| csv_lines(&std::fs::read_to_string(p).expect("span csv")).iter().skip(1).map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap())).collect::<Vec<(i64, i64)>>());
+        let (away, fresh) = (spans("HEATD_AIRWIN_AWAY").unwrap_or_default(), spans("HEATD_AIRWIN_FRESH"));
+        Self { config, feeds, weather, answers, air_temp, trv_temp, bundle, away, fresh }
     }
 
     fn weather_at(&self, ms: i64, max_age_ms: i64) -> [f64; 3] {
@@ -143,12 +145,14 @@ fn replay(dump: &Dump, config: &Config, from_ms: i64, to_ms: i64, with_trace: bo
     let mut episodes: Vec<Episode> = Vec::new();
     let mut trace = Vec::new();
     let age_ms = (dump.bundle.weather_max_age_min * MIN as f64) as i64;
-    let mut away_now = false;
+    let mut ctx_now = (false, false);
     while now <= to_ms {
-        let away = dump.away.iter().any(|a| a.0 <= now && now < a.1);
-        if away != away_now {
-            away_now = away;
-            w.set_context(config.rooms.iter().map(|r| (r.name.clone(), RoomCtx { hold: false, away, away_fresh: away })));
+        let inside = |spans: &[(i64, i64)]| spans.iter().any(|a| a.0 <= now && now < a.1);
+        let away = inside(&dump.away);
+        let ctx = (away, away && dump.fresh.as_deref().map_or(true, inside));
+        if ctx != ctx_now {
+            ctx_now = ctx;
+            w.set_context(config.rooms.iter().map(|r| (r.name.clone(), RoomCtx { hold: false, away: ctx.0, away_fresh: ctx.1 })));
         }
         while next < dump.feeds.len() && dump.feeds[next].0 <= now {
             let (ts, feed) = &dump.feeds[next];

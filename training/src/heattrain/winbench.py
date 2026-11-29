@@ -32,6 +32,7 @@ CONFIG = {
     "air_nodes": [11, 12],
     "air_clusters": [1026, 1029, 1037],
     "trv_attributes": [0, 8, 18],
+    "still_contact_timeout_min": 180,
     "absence": {"min_min": 30, "pad_min": 10, "guard_min": 20, "leave_kinds": ["presence_leave"], "arrive_kinds": ["presence_arrive"]},
     "today": {},
     "confirmed": [],
@@ -43,6 +44,7 @@ CONFIG = {
     "shadow_since": None,
     "bundles_dir": None,
     "bundle_edge_utc": "04:00",
+    "production_baseline": "heatd",
     "variants": [
         {"name": "v3_logged", "kind": "live"},
         {"name": "fusion_logged_shadow", "kind": "live_shadow"},
@@ -50,7 +52,7 @@ CONFIG = {
     + [
         {"name": f"{m}_{g or 'nogate'}", "kind": "replay", "mode": mode, "engine": eng, "away": g, "fidelity": ref}
         for m, mode, eng, ref in (("v3_replay", "v3", None, "v3_logged"), ("fusion_learned_replay", "fusion", "learned", "fusion_logged_shadow"), ("fusion_physics_replay", "fusion", "physics", "fusion_logged_shadow"))
-        for g in ("live", "oracle", None)
+        for g in ("signal_gate", "heatd", "oracle", None)
     ],
 }
 
@@ -201,19 +203,36 @@ class Truth:
             out.append((start, end))
         return out
 
-    def live_gate(self, ev, legs, phone_home, end):
-        a = self.cfg["absence"]
-        watch = sorted((max(ms, d["received_ts"] // 1000) if d.get("received_ts") else ms, ms, d) for ms, k, d in ev if k == "watch_state" and d.get("device"))
-        away = self.state_runs([(know, bool(d["away"])) for know, _, d in watch if d.get("away") is not None], end)
-        base = away + [(s + a["guard_min"] * MIN, e) for s, e in legs]
-        out = sorted(base)
+    def heatd_gate(self, end):
+        rows = self.lake.rows(f"select {MS}, inputs.occupancy, inputs.contact_age_min from {self.lake.view('decisions')} where inputs.occupancy is not null and ts <= to_timestamp({end} / 1000.0) order by ts")
+        limit = self.cfg["still_contact_timeout_min"] * MIN
+        away, fresh = [], []
+        for i, (ms, occ, age) in enumerate(rows):
+            nxt = rows[i + 1][0] if i + 1 < len(rows) else end
+            if occ != "away":
+                continue
+            away.append((ms, nxt))
+            if age is not None and age * MIN <= limit:
+                fresh.append((ms, min(nxt, ms + int(limit - age * MIN))))
+        return self.join(away), self.join(fresh)
+
+    def join(self, spans):
         merged = []
-        for x in out:
+        for x in sorted(spans):
+            if x[1] <= x[0]:
+                continue
             if merged and x[0] <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], x[1]))
             else:
                 merged.append(x)
-        return subtract(merged, phone_home)
+        return merged
+
+    def signal_gate(self, ev, legs, phone_home, end):
+        a = self.cfg["absence"]
+        watch = sorted((max(ms, d["received_ts"] // 1000) if d.get("received_ts") else ms, ms, d) for ms, k, d in ev if k == "watch_state" and d.get("device"))
+        away = self.state_runs([(know, bool(d["away"])) for know, _, d in watch if d.get("away") is not None], end)
+        base = away + [(s + a["guard_min"] * MIN, e) for s, e in legs]
+        return subtract(self.join(base), phone_home)
 
     def absences(self):
         a = self.cfg["absence"]
@@ -233,7 +252,8 @@ class Truth:
                 merged.append(s)
         runs = [r for r in subtract(merged, phone_home) if r[1] - r[0] >= a["min_min"] * MIN]
         padded = [(s + a["pad_min"] * MIN, e) for s, e in runs if e - s - a["pad_min"] * MIN > 0]
-        return {"live": self.live_gate(ev, leave_runs, phone_home, self.hi), "watch_runs": watch_runs, "leave_runs": leave_runs, "phone_home": phone_home, "phone_gone": phone_gone, "away": runs, "negative": padded}
+        heatd, heatd_fresh = self.heatd_gate(self.hi)
+        return {"signal_gate": self.signal_gate(ev, leave_runs, phone_home, self.hi), "heatd": heatd, "heatd_fresh": heatd_fresh, "watch_runs": watch_runs, "leave_runs": leave_runs, "phone_home": phone_home, "phone_gone": phone_gone, "away": runs, "negative": padded}
 
     def answers(self):
         v = self.lake.view("labels")
@@ -278,7 +298,7 @@ class Truth:
                 "confirmed": "user confirmed episodes from docs/heatd.md, UTC",
                 "today": "user statement: listed rooms open or closed in the given local time span, flur has no thermostat and is not scored",
             },
-            "gate_check": {"logged_away_suppressions": len(sup), "inside_live_gate": inside(ab["live"]), "inside_oracle": inside(ab["away"])},
+            "gate_check": {"logged_away_suppressions": len(sup), "inside_signal_gate": inside(ab["signal_gate"]), "inside_heatd": inside(ab["heatd"]), "inside_heatd_fresh": inside(ab["heatd_fresh"]), "inside_oracle": inside(ab["away"])},
             "absences": {k: [list(x) for x in v] for k, v in ab.items()},
             "negatives": [x for x in neg if keep(x)],
             "positives": [x for x in pos if keep(x)],
@@ -375,21 +395,22 @@ class Scorer:
         }
         return out
 
-    def days(self, eps):
+    def days(self, eps, floor=0):
         out = {}
         d = self.lo
         while d < self.hi:
             key = self.day(d)
             local = datetime.fromtimestamp(d / 1000, self.tz)
             nxt = int((datetime(local.year, local.month, local.day, tzinfo=self.tz) + timedelta(days=1)).timestamp() * 1000)
-            lo, hi = max(self.lo, int(datetime(local.year, local.month, local.day, tzinfo=self.tz).timestamp() * 1000)), min(self.hi, nxt)
+            lo, hi = max(self.lo, floor, int(datetime(local.year, local.month, local.day, tzinfo=self.tz).timestamp() * 1000)), max(min(self.hi, nxt), floor)
             s = self.score(eps, lo, hi)
             out[key] = {k: s[k] for k in ("opens", "frost_min", "absence_hours", "false_in_absence", "neg_hit", "false_off_min", "pos_total", "pos_hit")}
             d = nxt
         return out
 
-    def run(self, eps):
-        return {"splits": {n: self.score(eps, a, b) for n, (a, b) in self.splits.items()}, "days": self.days(eps)}
+    def run(self, eps, since=None):
+        floor = since or 0
+        return {"splits": {n: self.score(eps, max(a, floor), max(b, floor)) for n, (a, b) in self.splits.items()}, "days": self.days(eps, floor)}
 
 
 class Replays:
@@ -398,11 +419,13 @@ class Replays:
         self.work = Path(cfg["work"])
         self.runs = self.work / "runs"
         self.runs.mkdir(exist_ok=True)
-        self.away = {}
-        for mode, key in (("oracle", "away"), ("live", "live")):
-            path = self.runs / f"away_{mode}.csv"
-            path.write_text("from_ms,to_ms\n" + "".join(f"{a},{b}\n" for a, b in truth["absences"][key]))
-            self.away[mode] = path
+        self.away, self.fresh = {}, {}
+        for mode, key, fkey in (("oracle", "away", None), ("signal_gate", "signal_gate", None), ("heatd", "heatd", "heatd_fresh")):
+            for store, name, k in ((self.away, "away", key), (self.fresh, "fresh", fkey)):
+                if k:
+                    path = self.runs / f"{name}_{mode}.csv"
+                    path.write_text("from_ms,to_ms\n" + "".join(f"{a},{b}\n" for a, b in truth["absences"][k]))
+                    store[mode] = path
 
     def env(self, v, out):
         e = dict(os.environ)
@@ -413,6 +436,8 @@ class Replays:
             e["HEATD_AIRWIN_ENGINE"] = v.get("engine", "physics")
         if v.get("away"):
             e["HEATD_AIRWIN_AWAY"] = str(self.away[v["away"]])
+            if v["away"] in self.fresh:
+                e["HEATD_AIRWIN_FRESH"] = str(self.fresh[v["away"]])
         if v.get("set"):
             e["HEATD_AIRWIN_SET"] = ",".join(f"{k}={x}" for k, x in v["set"].items())
         if v.get("tables"):
@@ -420,7 +445,7 @@ class Replays:
         return e
 
     def key(self, v):
-        blob = json.dumps([v, stamp(self.lo), stamp(self.hi), (self.dump.dir / "air.csv").stat().st_size, (self.dump.dir / "trv.csv").stat().st_size, self.away[v["away"]].read_text() if v.get("away") else ""], sort_keys=True)
+        blob = json.dumps([v, stamp(self.lo), stamp(self.hi), (self.dump.dir / "air.csv").stat().st_size, (self.dump.dir / "trv.csv").stat().st_size, self.away[v["away"]].read_text() if v.get("away") else ""] + ([self.fresh[v["away"]].read_text()] if v.get("away") in self.fresh else []), sort_keys=True)
         return hashlib.sha1(blob.encode()).hexdigest()[:12]
 
     def chunks(self):
@@ -489,21 +514,33 @@ class Replays:
                 active[0][0].wait()
 
     def live(self, lake, v):
-        kinds = ("window_shadow",) if v["kind"] == "live_shadow" else ("window_open", "window_close")
+        kinds = (("window_shadow",) if v["kind"] == "live_shadow" else ("window_open", "window_close")) + ("startup",)
         ev = lake.rows(f"select {MS}, kind, detail from {lake.view('events')} where kind in ({','.join(repr(k) for k in kinds)}) order by ts")
         rows, open_ = [], {}
         for ms, kind, d in ev:
-            d = json.loads(d)
+            d = json.loads(d) if d else {}
             room, src = d.get("room"), d.get("source", "")
             if ms < self.lo or ms > self.hi or src == "manual":
                 continue
+            if kind == "startup":
+                for e in open_.values():
+                    e["to"] = ms
+                open_.clear()
+                continue
             opening = d.get("state") == "open" if kind == "window_shadow" else kind == "window_open"
-            if opening and room not in open_:
+            if opening:
+                if room in open_:
+                    open_.pop(room)["to"] = ms
                 open_[room] = {"room": room, "from": ms, "to": None, "source": src or "shadow"}
                 rows.append(open_[room])
-            elif not opening and room in open_:
+            elif room in open_:
                 open_.pop(room)["to"] = ms
         return Episodes(rows, self.hi)
+
+
+def since_ms(cfg, v):
+    since = v.get("since") or (cfg["shadow_since"] if v["kind"] == "live_shadow" else None)
+    return utc_ms(since) if since else None
 
 
 def fidelity(live, replay, tol_min, rooms, since):
@@ -582,7 +619,7 @@ def run_winbench(path):
     results, eps, fid = {}, {}, {}
     for v in cfg["variants"]:
         eps[v["name"]] = replays.live(lake, v) if v["kind"].startswith("live") else Episodes.from_csv(replays.runs / f"{v['name']}.csv", hi)
-        results[v["name"]] = scorer.run(eps[v["name"]])
+        results[v["name"]] = scorer.run(eps[v["name"]], since_ms(cfg, v))
     for v in cfg["variants"]:
         if v.get("fidelity"):
             ref = next(x for x in cfg["variants"] if x["name"] == v["fidelity"])
