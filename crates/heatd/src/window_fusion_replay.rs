@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::window::{TraceRow, WinEvent, Windows, LOCAL_TEMPERATURE, OCCUPIED_SETPOINT, PI_HEATING_DEMAND};
+use crate::window::{RoomCtx, TraceRow, WinEvent, Windows, LOCAL_TEMPERATURE, OCCUPIED_SETPOINT, PI_HEATING_DEMAND};
 use crate::window_fusion::PhysFit;
 use crate::window_model::Bundle;
 use std::collections::BTreeMap;
@@ -65,6 +65,7 @@ struct Dump {
     air_temp: Series,
     trv_temp: Series,
     bundle: Bundle,
+    away: Vec<(i64, i64)>,
 }
 
 fn num(s: &str) -> f64 {
@@ -105,8 +106,9 @@ impl Dump {
         feeds.sort_by_key(|f| f.0);
         let weather = table(dir, "weather.csv").iter().map(|r| (r[0].parse().unwrap(), [num(&r[3]), num(&r[4]), num(&r[5])])).collect();
         let answers = table(dir, "labels.csv").iter().filter(|r| r[2] == "window" && (r[5] == "yes" || r[5] == "no")).map(|r| (r[0].parse().unwrap(), r[1].clone(), r[5] == "yes")).collect();
-        let bundle = Bundle::load(dir).unwrap();
-        Self { config, feeds, weather, answers, air_temp, trv_temp, bundle }
+        let bundle = Bundle::load(&std::env::var("HEATD_AIRWIN_BUNDLE").map_or(dir.to_path_buf(), PathBuf::from)).unwrap();
+        let away = std::env::var("HEATD_AIRWIN_AWAY").map(|p| csv_lines(&std::fs::read_to_string(p).expect("away csv")).iter().skip(1).map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap())).collect()).unwrap_or_default();
+        Self { config, feeds, weather, answers, air_temp, trv_temp, bundle, away }
     }
 
     fn weather_at(&self, ms: i64, max_age_ms: i64) -> [f64; 3] {
@@ -141,7 +143,13 @@ fn replay(dump: &Dump, config: &Config, from_ms: i64, to_ms: i64, with_trace: bo
     let mut episodes: Vec<Episode> = Vec::new();
     let mut trace = Vec::new();
     let age_ms = (dump.bundle.weather_max_age_min * MIN as f64) as i64;
+    let mut away_now = false;
     while now <= to_ms {
+        let away = dump.away.iter().any(|a| a.0 <= now && now < a.1);
+        if away != away_now {
+            away_now = away;
+            w.set_context(config.rooms.iter().map(|r| (r.name.clone(), RoomCtx { hold: false, away, away_fresh: away })));
+        }
         while next < dump.feeds.len() && dump.feeds[next].0 <= now {
             let (ts, feed) = &dump.feeds[next];
             match feed {
@@ -243,6 +251,18 @@ fn confirmed() -> Vec<(String, i64, i64)> {
     ]
 }
 
+fn env_utc(name: &str, default: i64) -> i64 {
+    std::env::var(name).map_or(default, |t| utc(&t))
+}
+
+fn write_episodes(path: &str, episodes: &[Episode], from: i64) {
+    let mut out = String::from("room,from_ms,to_ms,source\n");
+    for e in episodes.iter().filter(|e| e.from >= from) {
+        out += &format!("{},{},{},{}\n", e.room, e.from, e.to.map_or(String::new(), |t| t.to_string()), e.source);
+    }
+    std::fs::write(path, out).unwrap();
+}
+
 fn dump_dir() -> PathBuf {
     PathBuf::from(std::env::var("HEATD_AIRWIN_DUMP").expect("HEATD_AIRWIN_DUMP"))
 }
@@ -329,7 +349,7 @@ fn write_trace(path: &str, trace: &[TraceRow]) {
 #[ignore]
 fn replay_fusion() {
     let dir = dump_dir();
-    let (from, to) = (utc("2026-11-09T20:00"), utc("2026-11-23T08:59"));
+    let (from, to) = (env_utc("HEATD_AIRWIN_FROM", utc("2026-11-09T20:00")), env_utc("HEATD_AIRWIN_TO", utc("2026-11-23T08:59")));
     let dump = Dump::load(&dir, from - 2 * DAY);
     let legacy = std::env::var("HEATD_AIRWIN_LEGACY").is_ok();
     let config = config_for(&dump, legacy);
@@ -337,6 +357,11 @@ fn replay_fusion() {
     let out = replay(&dump, &config, from, to, want_trace.is_some());
     if let Some(path) = &want_trace {
         write_trace(path, &out.trace);
+    }
+    let bench = std::env::var("HEATD_AIRWIN_EPISODES").ok();
+    if let Some(path) = &bench {
+        write_episodes(path, &out.episodes, from);
+        return;
     }
     let conf = confirmed();
     let held: Vec<i64> = std::env::var("HEATD_AIRWIN_HELD").unwrap_or_default().split(',').filter(|d| !d.is_empty()).map(|d| utc(&format!("2026-11-{d}T00:00"))).collect();
