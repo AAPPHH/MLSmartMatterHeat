@@ -1,6 +1,6 @@
 import json
 
-from heattrain.winbench import CONFIG, MIN, Episodes, Replays, Scorer, fidelity, merge, subtract
+from heattrain.winbench import CONFIG, MIN, Episodes, Replays, Scorer, Truth, fidelity, gate_stats, merge, subtract
 
 H = 60 * MIN
 
@@ -84,3 +84,26 @@ def test_live_closes_unclosed_open_on_reopen_and_startup():
     r.lo, r.hi = 0, 100 * MIN
     got = r.live(FakeLake(rows), {"kind": "live"}).rows
     assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in got] == [("bad", 10, 20), ("bad", 20, 30), ("kueche", 40, 50)]
+
+
+def gate_events():
+    return [(100 * MIN, "presence_leave", {}), (300 * MIN, "phone_presence", {"present": True}), (400 * MIN, "presence_arrive", {}), (500 * MIN, "phone_presence", {"present": False}), (520 * MIN, "watch_state", {"device": "w", "queued": False})]
+
+
+def test_causal_gate_starts_after_guard_and_ends_when_the_phone_is_home():
+    t = Truth(merge(CONFIG, {}), None, 0, 700 * MIN)
+    assert t.causal_gate({"guard_min": 20}, gate_events(), 0, 700 * MIN) == [(120 * MIN, 300 * MIN)]
+    assert t.causal_gate({"guard_min": 20, "hold_max_min": 100}, gate_events(), 0, 700 * MIN) == [(120 * MIN, 201 * MIN)]
+
+
+def test_phone_gone_needs_silent_watch_and_a_leave_is_not_required():
+    t = Truth(merge(CONFIG, {}), None, 0, 700 * MIN)
+    spans = t.causal_gate({"phone_min": 10, "silent_min": 60}, gate_events(), 0, 700 * MIN)
+    assert spans == [(510 * MIN, 520 * MIN), (580 * MIN, 700 * MIN)]
+    assert t.causal_gate({"phone_min": 10, "silent_min": 60}, gate_events()[:4], 0, 700 * MIN) == [(510 * MIN, 700 * MIN)]
+
+
+def test_gate_stats_counts_coverage_stale_hours_and_positive_overlap():
+    truth = {"absences": {"negative": [[100 * MIN, 200 * MIN]], "away": [[90 * MIN, 200 * MIN]]}, "positives": [{"from": 150 * MIN, "to": 160 * MIN}]}
+    s = gate_stats(truth, [(100 * MIN, 130 * MIN), (300 * MIN, 360 * MIN)], {"all": (0, 1000 * MIN)})["all"]
+    assert abs(s["neg_covered"] - 0.3) < 1e-9 and abs(s["stale_h"] - 1.0) < 1e-9 and s["pos_gate_min"] == 0
