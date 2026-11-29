@@ -569,9 +569,12 @@ def fmt(x, nd=2):
     return f"{x:.{nd}f}" if isinstance(x, float) else str(x)
 
 
-def report(results, fid, truth, scorer, path):
+def report(results, fid, truth, scorer, path, cfg):
     names = list(results)
-    lines = ["# Window benchmark baseline", "", f"range {stamp(scorer.lo)} .. {stamp(scorer.hi)} UTC, holdout from {stamp(scorer.holdout_from)} UTC", ""]
+    prod = cfg["production_baseline"]
+    mark = lambda n: n + " *" if n.split(" vs ")[0].endswith(f"_{prod}") or n in ("v3_logged", "fusion_logged_shadow") else n
+    since = {v["name"]: since_ms(cfg, v) for v in cfg["variants"] if since_ms(cfg, v)}
+    lines = ["# Window benchmark baseline", "", f"`*` production-faithful: logged production events and replays with the `{prod}` away gate (what heatd knew from logged decisions, incl. fresh flag); other gates are what-if.", "", ("scored only from: " + ", ".join(f"{n} {stamp(t)} UTC" for n, t in since.items()) + "" if since else ""), "", f"range {stamp(scorer.lo)} .. {stamp(scorer.hi)} UTC, holdout from {stamp(scorer.holdout_from)} UTC", ""]
     ab = truth["absences"]
     lines += [f"labels: absences {len(ab['negative'])} ({sum(b - a for a, b in ab['negative']) / (60 * MIN):.1f} h padded), user negatives {len(truth['negatives'])}, positives {len(truth['positives'])} (hard {sum(not p['soft'] for p in truth['positives'])}), dropped outside range {len(truth['dropped']['negatives'])} neg / {len(truth['dropped']['positives'])} pos", ""]
     cols = [("opens", "opens"), ("frost_min", "frost min"), ("absence_hours", "abs h"), ("false_in_absence", "false in abs"), ("false_per_absence_hour", "false/abs h"), ("neg_hit", "neg hit"), ("neg_total", "neg"), ("pos_hit", "pos hit"), ("pos_total", "pos"), ("pos_hard_hit", "hard hit"), ("pos_hard_total", "hard"), ("delay_median_min", "delay med"), ("pos_coverage", "pos cov"), ("false_off_min", "false off min"), ("false_valve_min", "false valve min")]
@@ -579,13 +582,13 @@ def report(results, fid, truth, scorer, path):
         lines += [f"## {split}", "", "| variant | " + " | ".join(c[1] for c in cols) + " |", "|" + "---|" * (len(cols) + 1)]
         for n in names:
             s = results[n]["splits"][split]
-            lines.append(f"| {n} | " + " | ".join(fmt(s[c[0]], 1 if c[0] in ("frost_min", "false_off_min", "false_valve_min", "absence_hours") else 2) for c in cols) + " |")
+            lines.append(f"| {mark(n)} | " + " | ".join(fmt(s[c[0]], 1 if c[0] in ("frost_min", "false_off_min", "false_valve_min", "absence_hours") else 2) for c in cols) + " |")
         lines.append("")
     lines += ["## replay fidelity (v3 replay vs logged v3, start within tolerance)", "", "| variant | scope | live | replay | matched | recall | precision | shift med min | minute jaccard |", "|---|---|---|---|---|---|---|---|---|"]
     for n, f in fid.items():
         for room, x in f.items():
-            lines.append(f"| {n} | {room} | {x['live']} | {x['replay']} | {x['matched']} | {fmt(x['recall'])} | {fmt(x['precision'])} | {fmt(x['shift_median_min'], 1)} | {fmt(x['minute_jaccard'])} |")
-    lines += ["", "## per day (false in abs / neg hit / opens / frost min / pos hit of total)", "", "| day | abs h | " + " | ".join(names) + " |", "|" + "---|" * (len(names) + 2)]
+            lines.append(f"| {mark(n)} | {room} | {x['live']} | {x['replay']} | {x['matched']} | {fmt(x['recall'])} | {fmt(x['precision'])} | {fmt(x['shift_median_min'], 1)} | {fmt(x['minute_jaccard'])} |")
+    lines += ["", "## per day (false in abs / neg hit / opens / frost min / pos hit of total)", "", "| day | abs h | " + " | ".join(mark(n) for n in names) + " |", "|" + "---|" * (len(names) + 2)]
     for day in next(iter(results.values()))["days"]:
         cells = []
         for n in names:
@@ -595,7 +598,7 @@ def report(results, fid, truth, scorer, path):
     lines += ["", "## positives (all splits)", "", "| variant | room | source | soft | hit | delay min | coverage |", "|---|---|---|---|---|---|---|"]
     for n in names:
         for p in results[n]["splits"]["all"]["positives"]:
-            lines.append(f"| {n} | {p['room']} | {p['source']} | {p['soft']} | {p['hit']} | {fmt(p['delay_min'], 1)} | {fmt(p['coverage'])} |")
+            lines.append(f"| {mark(n)} | {p['room']} | {p['source']} | {p['soft']} | {p['hit']} | {fmt(p['delay_min'], 1)} | {fmt(p['coverage'])} |")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -626,7 +629,7 @@ def run_winbench(path):
             since = max(lo, utc_ms(cfg["shadow_since"])) if ref["kind"] == "live_shadow" and cfg["shadow_since"] else lo
             fid[f"{v['name']} vs {ref['name']}"] = fidelity(eps[ref["name"]], eps[v["name"]], cfg["match_min"], cfg["rooms"], since)
     (work / "results.json").write_text(json.dumps({"results": results, "fidelity": fid}, indent=1))
-    report(results, fid, truth, scorer, work / "baseline.md")
+    report(results, fid, truth, scorer, work / "baseline.md", cfg)
     for n, r in results.items():
         s = r["splits"]
         print(n, {k: (round(s["all"][k], 2) if isinstance(s["all"][k], float) else s["all"][k]) for k in ("opens", "false_in_absence", "neg_hit", "pos_hit", "false_off_min")}, "holdout", {k: (round(s["holdout"][k], 2) if isinstance(s["holdout"][k], float) else s["holdout"][k]) for k in ("opens", "false_in_absence", "neg_hit", "pos_hit")})
