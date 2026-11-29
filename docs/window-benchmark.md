@@ -41,3 +41,7 @@ Fidelity: for a replay variant and its logged reference, episodes are matched pe
 - The replay is open loop (recorded valve and temperatures from the live control), see `docs/heatd.md`.
 - Nightly bundles exist only for the days still kept; earlier days use the oldest available one.
 - Tune on `train`, report `holdout`; positives in the holdout are few.
+
+## Learned acceptance filter (winlearn)
+
+`python -m heattrain.winlearn <config.json>` (config keys `bench`, `work`) builds per-room per-minute features from the benchmark dump (slopes, drop from rolling max, plan setpoint with frost-forced values masked, valve while heating allowed, neighbour slopes, house minimum slope, candidate age) and trains a logistic model on absence and negative-label minutes against positive-label minutes. Scores are leave-one-day-out on train days; holdout days use a model fitted on train days only. Candidate episodes come from a replay variant (`candidates`), the model accepts them and the hysteresis picks start and end. Setpoint values at or below `frost_max` are the controller's own frost reaction and are masked so the model cannot read the detector's output.
