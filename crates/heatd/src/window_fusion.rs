@@ -557,6 +557,7 @@ pub struct Posterior {
     pub mu: [f64; 3],
     pub own: f64,
     pub couple: f64,
+    pub strength: f64,
     pub contrib: [f64; CHANNELS],
     pub added: [f64; CHANNELS],
     pub raw: [f64; CHANNELS],
@@ -568,7 +569,7 @@ pub struct Posterior {
 
 impl Default for Posterior {
     fn default() -> Self {
-        Self { mu: [1.0, 0.0, 0.0], own: f64::NAN, couple: 0.0, contrib: [0.0; CHANNELS], added: [0.0; CHANNELS], raw: [0.0; CHANNELS], physics: false, independent: false, was_holding: false, quiet_until_ms: i64::MIN }
+        Self { mu: [1.0, 0.0, 0.0], own: f64::NAN, couple: 0.0, strength: f64::NEG_INFINITY, contrib: [0.0; CHANNELS], added: [0.0; CHANNELS], raw: [0.0; CHANNELS], physics: false, independent: false, was_holding: false, quiet_until_ms: i64::MIN }
     }
 }
 
