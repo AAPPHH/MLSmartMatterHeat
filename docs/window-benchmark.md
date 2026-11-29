@@ -1,0 +1,43 @@
+# Window-open benchmark
+
+Offline benchmark that scores competing window detectors against the same labels. Real lake extracts, label spans and results stay outside the repository (a working directory chosen in the config); only code and these rules are tracked.
+
+## Usage
+
+```
+python -m heattrain winbench <config.json>
+```
+
+Run from `training/` (`uv run python -m heattrain winbench <config.json>`). The config is a JSON file merged over `CONFIG` in `training/src/heattrain/winbench.py`. Required keys: `lake` (copy of `data/raw` and `data/parquet`), `work` (output directory), `heatd_toml` (copy of the live config), `bundle` (a v3 bundle), `from` (UTC minute, `YYYY-MM-DDTHH:MM`). Optional: `to`, `holdout_days` (5), `variants`, `today` (user statement for one local day), `confirmed` (user-confirmed episodes, `[room, from, to]` in UTC), `bundles_dir` (nightly bundles, one folder per version), `parallel`, `rebuild`.
+
+Steps, all cached in `work`: (1) build the replay dump (`dump/*.csv`, `config.toml`, `bundle.json`) from the lake, raw Arrow segments cover days without Parquet; (2) build `labels.json`; (3) run every replay variant through `cargo test -p heatd replay_fusion -- --ignored` (one process per bundle day); (4) score; (5) write `results.json` and `baseline.md`.
+
+Variants: `{"name", "kind": "replay", "mode": "v3"|"fusion", "engine": "learned"|"physics", "away": null|"live"|"oracle", "set": {key: number}, "tables": path, "fidelity": name of a logged variant}`. `set` maps to `HEATD_AIRWIN_SET`, `tables` to `HEATD_AIRWIN_TABLES`. `kind: "live"` scores the logged `window_open`/`window_close` events, `kind: "live_shadow"` the logged `window_shadow` events (with `since`). Variant names must be unique.
+
+Replay environment added for the benchmark: `HEATD_AIRWIN_FROM`, `HEATD_AIRWIN_TO` (UTC minutes), `HEATD_AIRWIN_EPISODES` (writes `room,from_ms,to_ms,source` and returns), `HEATD_AIRWIN_AWAY` (csv of away spans, the replay then sets the per-room away context), `HEATD_AIRWIN_BUNDLE` (bundle folder).
+
+## Labels
+
+- Absence (hard negative): union of `watch_state` away runs (by event time) and `presence_leave` to `presence_arrive` spans, minus `phone_presence` present intervals (a phone in the WLAN means home, phone absence alone never means away), runs of at least 30 min. The negative interval starts 10 min after leaving. Every new open alarm that starts inside is false while the user is away.
+- Away gates for the replay: `oracle` uses the absence runs without padding, known from the start. `live` approximates what heatd knew: `watch_state` away by receive time (queued uploads arrive late) plus leave spans starting after `away_guard_minutes`, minus phone-home. `labels.json` `gate_check` counts logged `window_suppressed` reason `away` events inside each gate.
+- User answers: `labels` rows of source `window` with answer yes or no, voided answers dropped. The interval is the overlapping `window_episode`, else the answer time minus 10 min.
+- Config statements (`today`, `confirmed`): rooms stated open are positives, rooms stated closed are negatives; a room without a thermostat is listed but not scored. Answers inside the stated span are not counted twice.
+
+## Metrics
+
+Per split (`all`, `train`, `holdout`; holdout = last `holdout_days` local days) and per local day:
+
+- `false_in_absence`, `false_per_absence_hour`: episodes starting inside a padded absence, per absence hour (all rooms summed).
+- `neg_hit` / `neg_total`: negative label spans overlapped by any episode of that room.
+- `pos_hit` / `pos_total`: positive spans with an open state within [start - 2, start + 15] min (soft positives with unknown start: +20 min), `delay_median_min`, `pos_coverage` (fraction of positive minutes covered).
+- `false_off_min`, `false_valve_min`: minutes the setpoint is forced to frost by false episodes (starting in absence or overlapping a negative), and the same weighted by the logged valve opening (heating demand lost).
+- `opens`, `frost_min`: all episodes and their minutes, including unlabelled ones.
+
+Fidelity: for a replay variant and its logged reference, episodes are matched per room by start within `match_min` (5 min); recall, precision, median start shift and minute Jaccard are reported.
+
+## Limits
+
+- Labels are sparse: unlabelled episodes are neither true nor false, so `opens` and `frost_min` are context, not accuracy.
+- The replay is open loop (recorded valve and temperatures from the live control), see `docs/heatd.md`.
+- Nightly bundles exist only for the days still kept; earlier days use the oldest available one.
+- Tune on `train`, report `holdout`; positives in the holdout are few.
