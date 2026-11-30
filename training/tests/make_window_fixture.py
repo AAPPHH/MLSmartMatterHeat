@@ -48,7 +48,7 @@ def synth_grid(cfg, seed=7):
 
 def fake_result(grid, cls, cfg):
     det = {"A": {"detected": True, "latency_min": 12, "channel": "house"}}
-    return {"detected_all": True, "detection": det, "latency_sum": 12, "threshold": THRESHOLDS, "extra": 0, "alarms_per_day": 0.0, "sigma": SIGMA, "alarms": []}
+    return {"detected_all": True, "detection": det, "latency_sum": 12, "threshold": THRESHOLDS, "threshold_alt": THRESHOLDS, "weak_channels": [], "extra": 0, "alarms_per_day": 0.0, "sigma": SIGMA, "alarms": []}
 
 
 def main():

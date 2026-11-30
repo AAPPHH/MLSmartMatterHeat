@@ -228,7 +228,7 @@ def test_stream_matches_vectorized_with_gaps_and_veto():
 
 def fake_room_result(detected):
     det = {"A": {"detected": detected, "latency_min": 14, "channel": "house"}}
-    return {"detected_all": detected, "detection": det, "latency_sum": 14, "threshold": {"house": 7.5, "wohnzimmer": 1.7, "bad": 9.0, "schlafzimmer": 2.0}, "extra": 1, "alarms_per_day": 0.1,
+    return {"detected_all": detected, "detection": det, "latency_sum": 14, "threshold": {"house": 7.5, "wohnzimmer": 1.7, "bad": 9.0, "schlafzimmer": 2.0}, "threshold_alt": {"house": 7.5, "wohnzimmer": 6.0, "bad": 9.0, "schlafzimmer": 2.0}, "detection_alt": det, "weak_channels": ["wohnzimmer"], "extra": 1, "alarms_per_day": 0.1,
             "sigma": {"wohnzimmer": 0.25, "bad": 0.15, "schlafzimmer": 0.3}, "alarms": [{"local": "11-07 09:19", "start": 3, "end": 9, "channels": ["house"], "gt": True, "in_event": False, "reason": "r"}]}
 
 
@@ -242,10 +242,10 @@ def test_export_requires_validation_and_writes_bundle(tmp_path, monkeypatch):
     monkeypatch.setattr(windowml, "evaluate_room", lambda grid, cls, c: fake_room_result(True))
     out, bundle, meta, ap, _ = window_bundle(config, "x", tmp_path, version="v1")
     b = json.loads((out / "bundle.json").read_text())
-    assert out == tmp_path / "window" / "v1" and b["threshold"] == 7.5 and b["thresholds"]["wohnzimmer"] == 1.7 and set(b["rooms"]) == {"wohnzimmer", "bad", "schlafzimmer"}
+    assert out == tmp_path / "window" / "v1" and b["threshold"] == 7.5 and b["thresholds"]["wohnzimmer"] == 1.7 and b["thresholds_alt"]["wohnzimmer"] == 6.0 and set(b["rooms"]) == {"wohnzimmer", "bad", "schlafzimmer"}
     assert b["rooms"]["bad"]["sigma"] == 0.15 and b["rooms"]["schlafzimmer"]["weight"] == 0.0 and b["rooms"]["bad"]["weight"] == 1.0 and b["clip"] > 1e6 and b["house_clip"] == 6.0
     assert all(len(m["coef"]) == len(b["feature_names"]) == 16 for m in b["rooms"].values())
-    assert json.loads((out / "meta.json").read_text())["eval"]["latency_sum"] == 14
+    assert json.loads((out / "meta.json").read_text())["eval"]["latency_sum"] == 14 and json.loads((out / "meta.json").read_text())["eval"]["weak_channels"] == ["wohnzimmer"]
     csv = parity_csv(b, g, slice(0, 600)).splitlines()
     assert csv[0].startswith("ts,supply,out,wind,rad,wohnzimmer_temp") and len(csv) == 601 and csv[-1].split(",")[-1] in ("0", "1")
 
@@ -361,6 +361,45 @@ def test_thresholds_use_gt_peak_and_median_ratio_for_unlabelled_rooms():
     assert ev.detection(S, thr)["A"] == {"detected": True, "latency_min": 5, "channel": "wohnzimmer"}
     al = ev.alarms(S, thr)
     assert sum(a["gt"] for a in al) == 1
+
+
+def calibration_case(weak_peak):
+    g, cfg = phys_grid()
+    room_cfg(g, cfg, rooms=("wohnzimmer",))
+    cfg["room"]["gt"].append(dict(cfg["room"]["gt"][0], id="B", channels=["bad"], open_utc=utc(g.t[3000]).isoformat(), exclude_utc=[utc(g.t[2970]).isoformat(), utc(g.t[3090]).isoformat()]))
+    ev = RoomEvaluator(g, cfg)
+    rng = np.random.default_rng(0)
+    S = {k: rng.uniform(0, 1, len(g.t)) for k in ("wohnzimmer", "bad", "schlafzimmer", "house")}
+    S["wohnzimmer"][2500:2521] = weak_peak
+    S["bad"][3005:3008] = 4.0
+    thr, q, med = ev.thresholds(S)
+    return ev, S, thr, q
+
+
+def test_calibrated_threshold_of_a_sub_noise_channel_is_its_own_noise_quantile():
+    ev, S, thr, q = calibration_case(0.3)
+    alt, weak = ev.calibrated(S, thr, q)
+    assert weak == ["wohnzimmer"] and thr["wohnzimmer"] == pytest.approx(0.27) and alt["wohnzimmer"] == pytest.approx(q["wohnzimmer"])
+    assert alt["bad"] == thr["bad"] and alt["schlafzimmer"] == thr["schlafzimmer"] and alt["house"] == thr["house"]
+    assert float(np.mean(S["wohnzimmer"] > alt["wohnzimmer"])) <= 0.01
+
+
+def test_calibrated_threshold_keeps_an_event_that_clears_its_noise():
+    ev, S, thr, q = calibration_case(5.0)
+    alt, weak = ev.calibrated(S, thr, q)
+    assert weak == [] and alt == thr
+
+
+def test_calibrated_threshold_is_independent_of_the_other_channels_events_and_follows_the_scale():
+    ev, S, thr, q = calibration_case(0.3)
+    alt = ev.calibrated(S, thr, q)[0]["wohnzimmer"]
+    weaker = {k: v.copy() for k, v in S.items()}
+    weaker["bad"][3005:3008] = 1.5
+    thr2, q2, _ = ev.thresholds(weaker)
+    assert ev.calibrated(weaker, thr2, q2)[0]["wohnzimmer"] == pytest.approx(alt)
+    scaled = {k: v * 2.5 for k, v in S.items()}
+    thr3, q3, _ = ev.thresholds(scaled)
+    assert ev.calibrated(scaled, thr3, q3)[0]["wohnzimmer"] == pytest.approx(2.5 * alt)
 
 
 def test_valve_reaction_needs_a_quiet_setpoint():

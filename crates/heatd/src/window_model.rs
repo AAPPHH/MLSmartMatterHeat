@@ -47,6 +47,8 @@ pub struct Bundle {
     pub house_clip: f64,
     pub veto_pad_min: i64,
     pub thresholds: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub thresholds_alt: BTreeMap<String, f64>,
     ffill_min: Ffill,
     valid: Valid,
     pub weather_max_age_min: f64,
@@ -70,6 +72,9 @@ impl Bundle {
                 bail!("window bundle {}: no valid threshold for {channel}", b.version);
             }
         }
+        if b.thresholds_alt.values().any(|t| !t.is_finite() || *t <= 0.0) {
+            bail!("window bundle {}: invalid alternative threshold", b.version);
+        }
         for (name, r) in &b.rooms {
             if r.coef.len() != FEATURES || r.coef.iter().chain([&r.intercept, &r.weight]).any(|v| !v.is_finite()) || !r.sigma.is_finite() || r.sigma <= 0.0 {
                 bail!("window bundle {}: invalid model for {name}", b.version);
@@ -84,6 +89,10 @@ impl Bundle {
 
     pub fn threshold(&self, channel: &str) -> f64 {
         self.thresholds.get(channel).copied().unwrap_or(f64::INFINITY)
+    }
+
+    pub fn threshold_alt(&self, channel: &str) -> f64 {
+        self.thresholds_alt.get(channel).copied().unwrap_or_else(|| self.threshold(channel))
     }
 
     fn same_shape(&self, o: &Self) -> bool {
@@ -128,11 +137,15 @@ pub struct Scored {
 
 impl Scored {
     pub fn alarms(&self, bundle: &Bundle) -> Vec<Channel> {
+        self.alarms_by(|channel| bundle.threshold(channel))
+    }
+
+    pub fn alarms_by(&self, threshold: impl Fn(&str) -> f64) -> Vec<Channel> {
         if self.veto {
             return Vec::new();
         }
-        let mut out: Vec<Channel> = self.z.iter().filter(|(name, z)| **z > bundle.threshold(name)).map(|(name, _)| Channel::Room(name.clone())).collect();
-        if self.house > bundle.threshold(HOUSE) {
+        let mut out: Vec<Channel> = self.z.iter().filter(|(name, z)| **z > threshold(name)).map(|(name, _)| Channel::Room(name.clone())).collect();
+        if self.house > threshold(HOUSE) {
             out.insert(0, Channel::House);
         }
         out
