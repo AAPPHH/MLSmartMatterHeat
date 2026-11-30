@@ -44,6 +44,7 @@ fn env(head: &str, schedule: &[(&str, &str, f64)]) -> Env {
         status,
         explorer: Arc::new(Mutex::new(crate::explore::Explorer::new(1))),
         tracker: Default::default(),
+        presfilter: Default::default(),
         boost,
         room_model: Default::default(),
         batch_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -240,4 +241,24 @@ async fn a_spent_raise_blocks_the_boost_and_a_boost_blocks_nothing_else() {
     assert_eq!((e.writes(), e.used(6)), (vec![18.0, 21.0], 1));
     let reply = e.state.boost.request("a", None, T0 + 6 * MIN + 30_000);
     assert!(reply["ok"] == false && reply["reason"].as_str().unwrap().contains("Budget"), "{reply}");
+}
+
+#[tokio::test]
+async fn the_shadow_presence_filter_never_changes_what_the_controller_wants() {
+    let plan = [("12:05", "12:20", 20.0), ("12:20", "12:40", 22.0), ("12:40", "23:00", 21.0)];
+    let plain = env("", &plan);
+    let shadowed = env("", &plan);
+    *shadowed.state.presfilter.lock().unwrap() = crate::presfilter::Shadow::with_model(crate::presfilter::Model::parse(&crate::presfilter_tests::model_json()).unwrap());
+    for minute in 0..45 {
+        let now = NaiveDate::from_ymd_opt(2025, 10, 27).unwrap().and_hms_opt(12, 0, 0).unwrap() + chrono::Duration::minutes(minute);
+        if minute % 5 == 0 {
+            shadowed.state.presfilter.lock().unwrap().watch(T0 + minute * MIN, T0 + minute * MIN, minute > 20, Some(false), None, None);
+        }
+        let a = control_step(&plain.state, now, T0 + minute * MIN).await.unwrap();
+        let b = control_step(&shadowed.state, now, T0 + minute * MIN).await.unwrap();
+        assert_eq!(a, b, "minute {minute}");
+    }
+    assert_eq!(plain.writes(), shadowed.writes());
+    assert!(shadowed.state.presfilter.lock().unwrap().logged());
+    assert!(!plain.state.presfilter.lock().unwrap().logged());
 }

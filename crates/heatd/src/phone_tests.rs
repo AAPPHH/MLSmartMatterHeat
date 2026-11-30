@@ -192,7 +192,7 @@ fn a_late_delivery_gap_still_counts_as_regular_and_a_restart_rebuilds_the_rhythm
         t.ingest("w", sample(at * MIN, at * MIN, false), 20.0);
     }
     assert_eq!(t.poll(226 * MIN, 20.0, Some(75.0)), left(151 * MIN));
-    let history: Vec<StateRow> = [0, 36, 72, 108].into_iter().map(|at| StateRow { device: "w".into(), ts: at * MIN, received_ms: at * MIN, away: false, motion: None, power: None }).collect();
+    let history: Vec<StateRow> = [0, 36, 72, 108].into_iter().map(|at| StateRow { device: "w".into(), ts: at * MIN, received_ms: at * MIN, away: false, motion: None, power: None, bedtime: None }).collect();
     let mut restarted = Tracker::default();
     restarted.warm(&history, 120 * MIN, 20.0);
     assert!(restarted.poll(150 * MIN, 20.0, Some(75.0)).is_empty());
@@ -201,7 +201,7 @@ fn a_late_delivery_gap_still_counts_as_regular_and_a_restart_rebuilds_the_rhythm
 
 #[test]
 fn a_restart_after_downtime_invents_no_leave_and_the_first_late_delivery_ends_nothing() {
-    let history: Vec<StateRow> = [0, 30, 60, 90].into_iter().map(|at| StateRow { device: "w".into(), ts: at * MIN, received_ms: at * MIN, away: false, motion: None, power: None }).collect();
+    let history: Vec<StateRow> = [0, 30, 60, 90].into_iter().map(|at| StateRow { device: "w".into(), ts: at * MIN, received_ms: at * MIN, away: false, motion: None, power: None, bedtime: None }).collect();
     let mut t = Tracker::default();
     t.warm(&history, 170 * MIN, 20.0);
     assert!(t.poll(171 * MIN, 20.0, Some(75.0)).is_empty() && !t.confirmed("w"));

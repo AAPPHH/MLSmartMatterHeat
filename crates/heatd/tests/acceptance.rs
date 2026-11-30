@@ -69,6 +69,7 @@ async fn phase1_acceptance_simulated_day() {
         commanded: Default::default(),
         explorer: Arc::new(std::sync::Mutex::new(crate::explore::Explorer::new(config.exploration_seed.unwrap()))),
         tracker: Default::default(),
+        presfilter: Default::default(),
         boost: Default::default(),
         room_model: Default::default(),
         failsafe: Default::default(),

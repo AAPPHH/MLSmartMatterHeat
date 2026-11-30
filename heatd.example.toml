@@ -43,6 +43,10 @@ neighbours = [
 # sweep_min = 10
 # absent_grace_min = 20
 
+# [presence.filter]
+# enabled = false
+# model_path = "/models/presfilter.json"
+
 [heat_source]
 kind = "oil"
 scope = "central"

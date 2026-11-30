@@ -320,11 +320,19 @@ pub struct PresenceSection {
     pub tracker_lookback_h: f64,
     pub heartbeat_silence_minutes: f64,
     pub phone: Option<PhoneSection>,
+    pub filter: FilterSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FilterSection {
+    pub enabled: bool,
+    pub model_path: String,
 }
 
 impl Default for PresenceSection {
     fn default() -> Self {
-        Self { restore: true, tracker_lookback_h: 72.0, heartbeat_silence_minutes: 75.0, phone: None }
+        Self { restore: true, tracker_lookback_h: 72.0, heartbeat_silence_minutes: 75.0, phone: None, filter: FilterSection::default() }
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::presfilter::{Decision, Filter, Model, Posterior};
 use crate::rules::{in_sleep_hours, Occupancy, Presence, Sample, Tracker, Transition};
 use crate::storage::{Motion, Power, StateRow};
 use std::path::Path;
@@ -16,6 +17,7 @@ struct Row {
     away: bool,
     motion: Option<Motion>,
     power: Option<Power>,
+    bedtime: Option<bool>,
 }
 
 fn utc(text: &str) -> i64 {
@@ -36,7 +38,7 @@ fn rows(dir: &Path) -> Vec<Row> {
         .skip(1)
         .map(|line| {
             let c: Vec<&str> = line.split(',').collect();
-            Row { kind: c[0].chars().next().unwrap(), t: c[1].parse().unwrap(), ts: c[2].parse().unwrap(), away: c[3] == "1", motion: field(c[4]), power: field(c[5]) }
+            Row { kind: c[0].chars().next().unwrap(), t: c[1].parse().unwrap(), ts: c[2].parse().unwrap(), away: c[3] == "1", motion: field(c[4]), power: field(c[5]), bedtime: c.get(6).and_then(|b| (!b.is_empty()).then_some(*b == "1")) }
         })
         .collect()
 }
@@ -57,7 +59,7 @@ fn feed(tracker: &mut Tracker, row: &Row, guard: f64) -> Vec<(String, Transition
 }
 
 fn warm(tracker: &mut Tracker, history: &[&Row], now_ms: i64, guard: f64) {
-    let rows: Vec<StateRow> = history.iter().map(|r| StateRow { device: DEVICE.into(), ts: r.ts, received_ms: r.t, away: r.away, motion: r.motion, power: r.power }).collect();
+    let rows: Vec<StateRow> = history.iter().map(|r| StateRow { device: DEVICE.into(), ts: r.ts, received_ms: r.t, away: r.away, motion: r.motion, power: r.power, bedtime: r.bedtime }).collect();
     tracker.warm(&rows, now_ms, guard);
 }
 
@@ -66,7 +68,37 @@ struct Tick {
     t: i64,
     state: bool,
     occupancy: bool,
+    filter_away: Option<bool>,
+    filter_asleep: Option<bool>,
+    old_sleep: bool,
+    truth_sleep: bool,
+    posterior: Option<Posterior>,
 }
+
+const SLEEP_HOLD_MS: i64 = 120 * MIN;
+const SLEEP_CAP_MS: i64 = 720 * MIN;
+
+fn sleep_truth(input: &[Row]) -> Vec<(i64, i64)> {
+    let mut rows: Vec<&Row> = input.iter().filter(|r| r.kind == 'W' && r.bedtime.is_some()).collect();
+    rows.sort_by_key(|r| r.ts);
+    let (mut out, mut start, mut last) = (Vec::new(), None::<i64>, 0);
+    for r in rows {
+        if let Some(s) = start.filter(|_| r.bedtime == Some(false) || r.ts - last > SLEEP_HOLD_MS) {
+            out.push((s, r.ts.min(last + SLEEP_HOLD_MS).min(s + SLEEP_CAP_MS)));
+            start = None;
+        }
+        if r.bedtime == Some(true) {
+            start.get_or_insert(r.ts);
+            last = r.ts;
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, (last + SLEEP_HOLD_MS).min(s + SLEEP_CAP_MS)));
+    }
+    out
+}
+
+type Status = (i64, bool, Option<Motion>, Option<Power>, Option<bool>);
 
 type Events = Vec<(i64, &'static str, i64)>;
 
@@ -79,16 +111,19 @@ fn note(events: &mut Events, t: i64, out: Vec<(String, Transition)>) {
     }
 }
 
-fn simulate(dir: &Path, config: &Config, from: i64, to: i64) -> (Vec<Tick>, Events) {
+fn simulate(dir: &Path, config: &Config, model: Option<&Model>, from: i64, to: i64) -> (Vec<Tick>, Events) {
     let input = rows(dir);
     let guard = config.away_guard_minutes;
     let silence = config.presence.heartbeat_silence_minutes;
     let phone_start = input.iter().find(|r| r.kind == 'P').map_or(i64::MAX, |r| r.t);
     let mut tracker = Tracker::default();
-    let mut status: Option<(i64, bool, Option<Motion>, Option<Power>)> = None;
+    let sleeps = sleep_truth(&input);
+    let mut filter = model.map(|m| Filter::new(m.clone()).with_fixed_offset(LOCAL_OFFSET_MS / MIN));
+    let mut status: Option<Status> = None;
     let mut contact = 0;
     let (mut ticks, mut events) = (Vec::new(), Vec::new());
     let mut next = 0;
+    let mut prev: Option<Decision> = None;
     let mut delivered: Vec<&Row> = Vec::new();
     let mut t = from;
     while t <= to {
@@ -100,16 +135,27 @@ fn simulate(dir: &Path, config: &Config, from: i64, to: i64) -> (Vec<Tick>, Even
                     let out = feed(&mut tracker, row, guard);
                     note(&mut events, row.t, out);
                     delivered.push(row);
+                    if let Some(f) = filter.as_mut() {
+                        f.watch(row.ts, row.t, row.away, row.bedtime, row.motion, row.power);
+                    }
                     contact = contact.max(row.t);
                     if status.is_none_or(|s| row.ts >= s.0) {
-                        status = Some((row.ts, row.away, row.motion, row.power));
+                        status = Some((row.ts, row.away, row.motion, row.power, row.bedtime));
                     }
                 }
                 'P' => {
                     let up = tracker.phone_probe(row.t, Some(1), GRACE_MS);
                     note(&mut events, row.t, up.arrived.map(|a| (String::from("phone"), a)).into_iter().collect());
+                    if let Some(f) = filter.as_mut() {
+                        f.phone(row.t);
+                    }
                 }
                 _ => {
+                    if let Some(f) = filter.as_mut() {
+                        *f = Filter::new(f.model().clone()).with_fixed_offset(LOCAL_OFFSET_MS / MIN);
+                        let rows: Vec<StateRow> = delivered.iter().filter(|r| r.ts >= row.t - LOOKBACK_MS).map(|r| StateRow { device: DEVICE.into(), ts: r.ts, received_ms: r.t, away: r.away, motion: r.motion, power: r.power, bedtime: r.bedtime }).collect();
+                        f.warm(&rows, row.t);
+                    }
                     tracker = Tracker::default();
                     let mut history: Vec<&Row> = delivered.iter().copied().filter(|r| r.ts >= row.t - LOOKBACK_MS).collect();
                     history.sort_by_key(|r| (r.ts, r.t));
@@ -138,7 +184,12 @@ fn simulate(dir: &Path, config: &Config, from: i64, to: i64) -> (Vec<Tick>, Even
             sleep: false,
             bedtime: false,
         };
-        ticks.push(Tick { t, state: away, occupancy: presence.occupancy(config) == Occupancy::Away });
+        let posterior = filter.as_ref().map(|f| f.posterior(t));
+        let decision: Option<Decision> = posterior.zip(model).map(|(p, m)| p.decide(&m.cost, prev));
+        prev = decision;
+        let old_sleep = status.is_some_and(|s| s.4 == Some(true));
+        let truth_sleep = sleeps.iter().any(|(a, b)| t >= *a && t < *b);
+        ticks.push(Tick { t, state: away, occupancy: presence.occupancy(config) == Occupancy::Away, filter_away: decision.map(|d| d.away), filter_asleep: decision.map(|d| d.asleep), old_sleep, truth_sleep, posterior });
         t += MIN;
     }
     (ticks, events)
@@ -155,6 +206,28 @@ fn spans(ticks: &[Tick], inside: impl Fn(i64) -> bool) -> Vec<(i64, i64)> {
     out
 }
 
+fn runs(ticks: &[Tick], on: impl Fn(&Tick) -> bool) -> usize {
+    ticks.windows(2).filter(|w| on(&w[0]) != on(&w[1])).count()
+}
+
+fn table(name: &str, ticks: &[Tick], absences: &[(i64, i64)], away: impl Fn(&Tick) -> bool) {
+    println!("{name}
+absence	leave_known_min	arrive_known_min	covered_min	truth_min");
+    let (mut covered, mut total) = (0, 0);
+    for (s, e) in absences.iter().filter(|(s, e)| ticks.first().is_some_and(|k| *e >= k.t) && ticks.last().is_some_and(|k| *s <= k.t)) {
+        let inside: Vec<&Tick> = ticks.iter().filter(|k| k.t >= *s && k.t <= *e).collect();
+        let leave = inside.iter().find(|k| away(k)).map(|k| (k.t - s) / MIN);
+        let arrive = inside.last().filter(|k| away(k)).and_then(|_| ticks.iter().find(|k| k.t > *e && !away(k))).map(|k| (k.t - e) / MIN);
+        let fmt = |v: Option<i64>| v.map_or("-".to_string(), |m| m.to_string());
+        let c = inside.iter().filter(|k| away(k)).count();
+        covered += c;
+        total += inside.len();
+        println!("{}	{}	{}	{}	{}", clock(*s), fmt(leave), fmt(arrive), c, inside.len());
+    }
+    let false_away = ticks.iter().filter(|k| away(k) && !absences.iter().any(|(s, e)| k.t >= *s && k.t <= *e)).count();
+    println!("summary	{name}	covered {covered}/{total}	false_away_min {false_away}	flips {}", runs(ticks, |k| away(k)));
+}
+
 #[test]
 #[ignore]
 fn replay_presence_inputs() {
@@ -162,24 +235,39 @@ fn replay_presence_inputs() {
     let config = Config::parse(&std::fs::read_to_string(dir.join("config.toml")).unwrap()).unwrap();
     let from = utc(&std::env::var("HEATD_PRESENCE_FROM").expect("HEATD_PRESENCE_FROM"));
     let to = utc(&std::env::var("HEATD_PRESENCE_TO").expect("HEATD_PRESENCE_TO"));
-    let (ticks, events) = simulate(&dir, &config, from, to);
+    let model = std::env::var("HEATD_PRESENCE_MODEL").ok().map(|p| Model::parse(&std::fs::read_to_string(p).unwrap()).unwrap());
+    let (ticks, events) = simulate(&dir, &config, model.as_ref(), from, to);
     let absences = truth(&dir);
-    println!("absence\tleave_known_min\tarrive_known_min\tstate_covered_min\toccupancy_away_min\ttruth_min");
-    for (s, e) in &absences {
-        let inside: Vec<&Tick> = ticks.iter().filter(|k| k.t >= *s && k.t <= *e).collect();
-        let leave = inside.iter().find(|k| k.state).map(|k| (k.t - s) / MIN);
-        let arrive = inside.last().filter(|k| k.state).and_then(|_| ticks.iter().find(|k| k.t > *e && !k.state)).map(|k| (k.t - e) / MIN);
-        let fmt = |v: Option<i64>| v.map_or("-".to_string(), |m| m.to_string());
-        println!("{}\t{}\t{}\t{}\t{}\t{}", clock(*s), fmt(leave), fmt(arrive), inside.iter().filter(|k| k.state).count(), inside.iter().filter(|k| k.occupancy).count(), inside.len());
+    table("presfix", &ticks, &absences, |k| k.state);
+    table("presfix_occupancy", &ticks, &absences, |k| k.occupancy);
+    if model.is_some() {
+        table("filter", &ticks, &absences, |k| k.filter_away == Some(true));
+        let stale = |f: &dyn Fn(&Tick) -> bool| ticks.iter().filter(|k| f(k) && !k.truth_sleep).count();
+        let missed = |f: &dyn Fn(&Tick) -> bool| ticks.iter().filter(|k| !f(k) && k.truth_sleep).count();
+        println!("sleep	false_sleep_min	missed_sleep_min	flips");
+        println!("old_last_row	{}	{}	{}", stale(&|k| k.old_sleep), missed(&|k| k.old_sleep), runs(&ticks, |k| k.old_sleep));
+        println!("filter	{}	{}	{}", stale(&|k| k.filter_asleep == Some(true)), missed(&|k| k.filter_asleep == Some(true)), runs(&ticks, |k| k.filter_asleep == Some(true)));
+        for probe in std::env::var("HEATD_PRESENCE_PROBE").unwrap_or_default().split(';').filter(|p| !p.is_empty()) {
+            let at = utc(&format!("2026-{}", probe.replace(' ', "T")));
+            if let Some(k) = ticks.iter().find(|k| k.t == at) {
+                let p = k.posterior.unwrap();
+                println!("probe {probe} UTC	p(awake,asleep,away)=({:.3},{:.3},{:.3})	filter away={:?} asleep={:?}	presfix state_away={} occupancy_away={} old_sleep={}	silence_min={:?} phone_age_min={:?}", p.p[0], p.p[1], p.p[2], k.filter_away, k.filter_asleep, k.state, k.occupancy, k.old_sleep, p.silence_min.map(|v| v.round()), p.phone_age_min.map(|v| v.round()));
+            }
+        }
+        if let Ok(path) = std::env::var("HEATD_PRESENCE_TRACE") {
+            let lines: Vec<String> = ticks.iter().filter_map(|k| k.posterior.map(|p| format!("{},{:.9},{:.9},{:.9}", k.t, p.p[0], p.p[1], p.p[2]))).collect();
+            std::fs::write(path, lines.join("
+")).unwrap();
+        }
     }
     let stale = spans(&ticks, |t| absences.iter().any(|(s, e)| t >= *s && t <= *e));
     println!("stale_away_spans (outside truth)");
     for (a, b) in &stale {
-        println!("{}\t{}\t{:.1} h", clock(*a), clock(*b), (b - a + MIN) as f64 / (60.0 * MIN as f64));
+        println!("{}	{}	{:.1} h", clock(*a), clock(*b), (b - a + MIN) as f64 / (60.0 * MIN as f64));
     }
-    println!("stale_total_h\t{:.1}", stale.iter().map(|(a, b)| (b - a + MIN) as f64).sum::<f64>() / (60.0 * MIN as f64));
+    println!("stale_total_h	{:.1}", stale.iter().map(|(a, b)| (b - a + MIN) as f64).sum::<f64>() / (60.0 * MIN as f64));
     println!("events");
     for (t, name, since) in events {
-        println!("{}\t{}\tsince {}", clock(t), name, clock(since));
+        println!("{}	{}	since {}", clock(t), name, clock(since));
     }
 }

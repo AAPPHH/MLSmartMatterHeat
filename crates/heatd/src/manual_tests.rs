@@ -48,6 +48,7 @@ pub(crate) fn env_with(head: &str) -> Env {
         status,
         explorer: Arc::new(Mutex::new(crate::explore::Explorer::new(1))),
         tracker: Default::default(),
+        presfilter: Default::default(),
         boost: Default::default(),
         batch_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         devices: Default::default(),

@@ -38,6 +38,8 @@ mod plan_tests;
 #[cfg(test)]
 mod phone_tests;
 #[cfg(test)]
+mod presfilter_tests;
+#[cfg(test)]
 mod node_health_tests;
 mod report;
 #[cfg(test)]
@@ -76,6 +78,7 @@ mod window_fusion_tests;
 mod window_fusion_replay;
 #[cfg(test)]
 mod presence_replay;
+mod presfilter;
 mod window_model;
 #[cfg(test)]
 mod window_model_tests;
@@ -295,6 +298,7 @@ async fn serve(config: Config) -> Result<()> {
         commanded: Default::default(),
         explorer: Arc::new(std::sync::Mutex::new(explore::Explorer::new(config.exploration_seed.unwrap_or_else(|| lake::now_us() as u64)))),
         tracker: Default::default(),
+        presfilter: Arc::new(std::sync::Mutex::new(presfilter::Shadow::load(&config.presence.filter))),
         batch_seq: Arc::new(std::sync::atomic::AtomicU64::new(lake::now_us() as u64)),
         config,
     };

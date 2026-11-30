@@ -83,6 +83,7 @@ fn env(url: &str, token_file: Option<&str>, started_us: i64) -> Env {
         status,
         explorer: Arc::new(Mutex::new(crate::explore::Explorer::new(1))),
         tracker: Default::default(),
+        presfilter: Default::default(),
         boost: Default::default(),
         room_model: Default::default(),
         batch_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
