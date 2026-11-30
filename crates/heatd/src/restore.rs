@@ -171,7 +171,11 @@ pub fn restore(state: &AppState, now_ms: i64) -> Result<String> {
             let watch_rows: Vec<_> = history.iter().filter(|r| !state.watchmatch.is_anchor(&r.device)).cloned().collect();
             shadow.warm(&watch_rows, now_ms);
             let from = now_ms - (cfg.presence.tracker_lookback_h * 3_600_000.0) as i64;
-            shadow.phone_events(&phone_events(root, from, now_ms)?, now_ms);
+            let sightings = phone_events(root, from, now_ms).unwrap_or_else(|e| {
+                eprintln!("presfilter restore: {e:#}");
+                Vec::new()
+            });
+            shadow.phone_events(&sightings, now_ms);
         }
         drop(shadow);
         if let Some(since) = tracker.confirmed_since() {

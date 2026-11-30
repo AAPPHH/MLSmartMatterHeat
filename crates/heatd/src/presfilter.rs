@@ -257,6 +257,7 @@ impl Filter {
         Self { model, bins: BTreeMap::new(), sightings: BTreeSet::new(), phone_ever: false, last_sight_ms: None, last_recv_ms: None, ckpt: None, fixed_offset_min: None }
     }
 
+    #[cfg(test)]
     pub fn with_fixed_offset(mut self, minutes: i64) -> Self {
         self.fixed_offset_min = Some(minutes);
         self
@@ -369,7 +370,7 @@ impl Filter {
         let lo = now - self.model.lookback_min;
         if self.ckpt.is_none() {
             let first = self.bins.keys().next().copied().into_iter().chain(self.sightings.iter().next().copied()).min();
-            let start = first.map_or(lo, |e| e - 1);
+            let start = first.map_or(lo, |e| (e - 1).max(lo));
             self.ckpt = Some((start, self.prior_at(start)));
         }
         let (cm, ca) = self.ckpt.unwrap();

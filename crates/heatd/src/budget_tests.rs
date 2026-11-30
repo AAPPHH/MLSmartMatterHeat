@@ -262,3 +262,20 @@ async fn the_shadow_presence_filter_never_changes_what_the_controller_wants() {
     assert!(shadowed.state.presfilter.lock().unwrap().logged());
     assert!(!plain.state.presfilter.lock().unwrap().logged());
 }
+
+#[tokio::test]
+async fn a_live_phone_probe_hit_reaches_the_shadow_filter_and_caps_away() {
+    let e = env("", &[("12:05", "12:20", 20.0)]);
+    let now = crate::lake::now_us() / 1000;
+    let mut shadow = crate::presfilter::Shadow::with_model(crate::presfilter::Model::parse(&crate::presfilter_tests::model_json()).unwrap());
+    shadow.phone(now - 400 * MIN);
+    for m in 0..60 {
+        shadow.watch(now - (400 - m) * MIN, now - (400 - m) * MIN, false, Some(false), None, None);
+    }
+    *e.state.presfilter.lock().unwrap() = shadow;
+    let p_away = |ev: Option<crate::lake::Event>| serde_json::from_str::<serde_json::Value>(&ev.unwrap().detail.unwrap()).unwrap()["p_away"].as_f64().unwrap();
+    let before = p_away(e.state.presfilter.lock().unwrap().step(now, None));
+    crate::phone::apply(&e.state, 20 * MIN, Some("192.0.2.42".parse().unwrap()));
+    let after = p_away(e.state.presfilter.lock().unwrap().step(now + 2 * MIN, None));
+    assert!(before > 0.5 && after < 0.05, "{before} {after}");
+}

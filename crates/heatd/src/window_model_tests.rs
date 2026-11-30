@@ -33,10 +33,10 @@ pub fn toy_bundle_alt(rooms: &[(&str, u64, f64)], thresholds: &[(&str, f64)], al
 }
 
 #[test]
-fn an_invalid_alternative_threshold_rejects_the_bundle_and_a_missing_one_falls_back() {
+fn an_invalid_alternative_threshold_is_dropped_and_a_missing_one_falls_back() {
     let mut v = toy_json(&[("a", 5, 1.0)], 3.0, 0);
     v["thresholds_alt"] = json!({"a": -1.0});
-    assert!(Bundle::parse(&v.to_string()).is_err());
+    assert_eq!(Bundle::parse(&v.to_string()).unwrap().threshold_alt("a"), 50.0);
     let b = toy_bundle_alt(&[("a", 5, 1.0)], &[], &[("a", 7.0)]);
     assert_eq!((b.threshold_alt("a"), b.threshold_alt("house"), b.threshold("a")), (7.0, 3.0, 50.0));
 }

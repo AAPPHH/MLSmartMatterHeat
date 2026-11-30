@@ -62,7 +62,7 @@ impl Bundle {
         if kind != KIND {
             bail!("window bundle {} has kind {kind}, expected {KIND}", raw.get("version").and_then(|v| v.as_str()).unwrap_or("?"));
         }
-        let b: Self = serde_json::from_value(raw).context("window bundle")?;
+        let mut b: Self = serde_json::from_value(raw).context("window bundle")?;
         let positive = [b.since_open_cap, b.house_clip, b.weather_max_age_min, b.ffill_min.temp, b.ffill_min.valve, b.ffill_min.setpoint, b.open_valve_pct + 1.0];
         if b.taus.len() != TAUS || b.taus.iter().chain(&positive).any(|v| !v.is_finite() || *v <= 0.0) || b.horizon_min == 0 || b.rooms.is_empty() || b.veto_pad_min < 0 {
             bail!("window bundle {}: invalid parameters", b.version);
@@ -72,9 +72,7 @@ impl Bundle {
                 bail!("window bundle {}: no valid threshold for {channel}", b.version);
             }
         }
-        if b.thresholds_alt.values().any(|t| !t.is_finite() || *t <= 0.0) {
-            bail!("window bundle {}: invalid alternative threshold", b.version);
-        }
+        b.thresholds_alt.retain(|_, t| t.is_finite() && *t > 0.0);
         for (name, r) in &b.rooms {
             if r.coef.len() != FEATURES || r.coef.iter().chain([&r.intercept, &r.weight]).any(|v| !v.is_finite()) || !r.sigma.is_finite() || r.sigma <= 0.0 {
                 bail!("window bundle {}: invalid model for {name}", b.version);
