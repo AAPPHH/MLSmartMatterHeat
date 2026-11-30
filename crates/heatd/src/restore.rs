@@ -148,10 +148,7 @@ pub fn restore(state: &AppState, now_ms: i64) -> Result<String> {
     let history = state.storage.state_history(now_ms - (cfg.presence.tracker_lookback_h * 3_600_000.0) as i64)?;
     {
         let mut tracker = state.tracker.lock().unwrap();
-        for h in &history {
-            let _ = tracker.observe(&h.device, h.ts, h.away, h.motion, h.power);
-        }
-        drop(tracker.poll(now_ms, cfg.away_guard_minutes, None));
+        tracker.warm(&history, now_ms, cfg.away_guard_minutes);
         if let Some(since) = tracker.confirmed_since() {
             state.boost.seed_away(since);
         }

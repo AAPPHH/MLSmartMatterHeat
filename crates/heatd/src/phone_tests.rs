@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::phone::*;
-use crate::rules::{Tracker, Transition};
-use crate::storage::{Motion, Power};
+use crate::rules::{Sample, Tracker, Transition};
+use crate::storage::{Motion, Power, StateRow};
 
 const MIN: i64 = 60_000;
 const GRACE: i64 = 20 * MIN;
@@ -125,4 +125,123 @@ fn config_section_defaults_and_validation() {
     assert_eq!((p.probe_s, p.sweep_min, p.absent_grace_min), (60, 10.0, 20.0));
     assert!(Config::parse("[presence.phone]\nmac = 'nope'\n").is_err());
     assert!(Config::parse("[presence.phone]\nmac = 'aa:bb:cc:dd:ee:ff'\nsubnet = 'x'\n").is_err());
+}
+
+fn sample(ts: i64, received_ms: i64, away: bool) -> Sample {
+    Sample { ts, received_ms, away, motion: Some(Motion::Moving), power: Some(Power::Doze), heartbeat: Some(false) }
+}
+
+fn regular(t: &mut Tracker, until: i64) {
+    for k in 0..=until / (30 * MIN) {
+        t.ingest("w", sample(k * 30 * MIN, k * 30 * MIN, false), 20.0);
+    }
+}
+
+fn left(since: i64) -> Vec<(String, Transition)> {
+    vec![("w".to_string(), Transition::Left { since })]
+}
+
+#[test]
+fn watch_silence_counts_from_the_latest_home_signal_and_since_never_precedes_it() {
+    let mut t = Tracker::default();
+    regular(&mut t, 90 * MIN);
+    t.phone_probe(150 * MIN, Some(42), GRACE);
+    t.phone_probe(171 * MIN, None, GRACE);
+    assert!(t.poll(200 * MIN, 20.0, Some(75.0)).is_empty());
+    assert_eq!(t.poll(226 * MIN, 20.0, Some(75.0)), left(150 * MIN));
+}
+
+#[test]
+fn a_watch_away_row_older_than_the_last_phone_sighting_cannot_confirm_a_stale_leave_later() {
+    let mut t = Tracker::default();
+    t.phone_probe(0, Some(42), GRACE);
+    t.observe("w", 10 * MIN, true, Some(Motion::Moving), None);
+    t.observe("w", 11 * MIN, true, Some(Motion::Moving), None);
+    t.phone_probe(60 * MIN, Some(42), GRACE);
+    t.observe("w", 30 * MIN, true, Some(Motion::Moving), None);
+    t.phone_probe(100 * MIN, None, GRACE);
+    assert!(t.poll(200 * MIN, 20.0, None).is_empty() && !t.away("w", true));
+    t.observe("w", 150 * MIN, true, Some(Motion::Moving), None);
+    t.observe("w", 151 * MIN, true, Some(Motion::Moving), None);
+    assert_eq!(t.poll(200 * MIN, 20.0, None), left(150 * MIN));
+}
+
+#[test]
+fn phone_return_drops_a_pending_unconfirmed_watch_leave() {
+    let mut t = Tracker::default();
+    away_watch(&mut t, 0);
+    t.phone_probe(5 * MIN, Some(42), GRACE);
+    t.phone_probe(40 * MIN, None, GRACE);
+    assert!(t.poll(100 * MIN, 20.0, None).is_empty() && t.confirmed_since().is_none());
+}
+
+#[test]
+fn a_late_watch_batch_ends_a_silent_leave_and_older_rows_are_dropped() {
+    let mut t = Tracker::default();
+    regular(&mut t, 90 * MIN);
+    assert_eq!(t.poll(170 * MIN, 20.0, Some(75.0)), left(90 * MIN));
+    assert_eq!(t.ingest("w", sample(95 * MIN, 400 * MIN, false), 20.0), vec![("w".to_string(), Transition::Arrived)]);
+    assert!(!t.away("w", false));
+    assert!(t.ingest("w", sample(92 * MIN, 400 * MIN, true), 20.0).is_empty() && !t.confirmed("w"));
+}
+
+#[test]
+fn a_late_delivery_gap_still_counts_as_regular_and_a_restart_rebuilds_the_rhythm() {
+    let mut t = Tracker::default();
+    for at in [0, 36, 72, 151] {
+        t.ingest("w", sample(at * MIN, at * MIN, false), 20.0);
+    }
+    assert_eq!(t.poll(226 * MIN, 20.0, Some(75.0)), left(151 * MIN));
+    let history: Vec<StateRow> = [0, 36, 72, 108].into_iter().map(|at| StateRow { device: "w".into(), ts: at * MIN, received_ms: at * MIN, away: false, motion: None, power: None }).collect();
+    let mut restarted = Tracker::default();
+    restarted.warm(&history, 120 * MIN, 20.0);
+    assert!(restarted.poll(150 * MIN, 20.0, Some(75.0)).is_empty());
+    assert_eq!(restarted.poll(196 * MIN, 20.0, Some(75.0)), left(108 * MIN));
+}
+
+#[test]
+fn a_restart_after_downtime_invents_no_leave_and_the_first_late_delivery_ends_nothing() {
+    let history: Vec<StateRow> = [0, 30, 60, 90].into_iter().map(|at| StateRow { device: "w".into(), ts: at * MIN, received_ms: at * MIN, away: false, motion: None, power: None }).collect();
+    let mut t = Tracker::default();
+    t.warm(&history, 170 * MIN, 20.0);
+    assert!(t.poll(171 * MIN, 20.0, Some(75.0)).is_empty() && !t.confirmed("w"));
+    assert_eq!(t.poll(246 * MIN, 20.0, Some(75.0)), left(90 * MIN));
+}
+
+#[test]
+fn a_late_batch_with_an_old_home_row_arrives_exactly_once() {
+    let mut t = Tracker::default();
+    regular(&mut t, 90 * MIN);
+    t.phone_probe(100 * MIN, Some(42), GRACE);
+    t.phone_probe(121 * MIN, None, GRACE);
+    assert_eq!(t.poll(200 * MIN, 20.0, Some(75.0)), left(100 * MIN));
+    let mut all = Vec::new();
+    all.extend(t.ingest("w", sample(95 * MIN, 400 * MIN, false), 20.0));
+    for at in [130, 131] {
+        all.extend(t.ingest("w", sample(at * MIN, 400 * MIN, true), 20.0));
+    }
+    all.extend(t.ingest("w", sample(395 * MIN, 400 * MIN, false), 20.0));
+    assert_eq!(all, vec![("w".to_string(), Transition::Arrived)]);
+}
+
+#[test]
+fn a_stale_leave_after_a_phone_return_is_ignored() {
+    let mut t = Tracker::default();
+    regular(&mut t, 90 * MIN);
+    t.phone_probe(100 * MIN, Some(42), GRACE);
+    assert!(t.poll(300 * MIN, 20.0, Some(75.0)).is_empty() && !t.away("w", true));
+    t.phone_probe(160 * MIN, None, GRACE);
+    assert!(t.observe("w", 99 * MIN, true, Some(Motion::Moving), None).is_none());
+    assert!(t.poll(200 * MIN, 20.0, None).is_empty() && !t.confirmed("w"));
+}
+
+#[test]
+fn a_gone_phone_alone_never_leaves() {
+    let mut t = Tracker::default();
+    regular(&mut t, 120 * MIN);
+    t.phone_probe(100 * MIN, Some(42), GRACE);
+    for at in 121..=240 {
+        t.phone_probe(at * MIN, None, GRACE);
+    }
+    assert!(t.poll(165 * MIN, 20.0, Some(75.0)).is_empty() && !t.away("w", false));
 }
