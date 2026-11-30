@@ -162,7 +162,10 @@ pub fn restore(state: &AppState, now_ms: i64) -> Result<String> {
     let history = state.storage.state_history(now_ms - (cfg.presence.tracker_lookback_h * 3_600_000.0) as i64)?;
     {
         let mut tracker = state.tracker.lock().unwrap();
-        tracker.warm(&history, now_ms, cfg.away_guard_minutes);
+        for h in &history {
+            let _ = tracker.observe(&h.device, h.ts, h.away, h.motion, h.power);
+        }
+        drop(tracker.poll(now_ms, cfg.away_guard_minutes, None));
         let mut shadow = state.presfilter.lock().unwrap();
         if shadow.enabled() {
             let watch_rows: Vec<_> = history.iter().filter(|r| !state.watchmatch.is_anchor(&r.device)).cloned().collect();

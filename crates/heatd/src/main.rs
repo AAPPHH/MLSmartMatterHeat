@@ -76,8 +76,6 @@ mod window_fusion;
 mod window_fusion_tests;
 #[cfg(test)]
 mod window_fusion_replay;
-#[cfg(test)]
-mod presence_replay;
 mod presfilter;
 mod window_model;
 #[cfg(test)]

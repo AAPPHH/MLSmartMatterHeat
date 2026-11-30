@@ -139,10 +139,6 @@ impl PhoneLink {
         self.vouch = self.last_seen_ms.is_some_and(|t| now_ms - t <= grace_ms);
     }
 
-    pub fn last_seen_ms(&self) -> Option<i64> {
-        self.last_seen_ms
-    }
-
     pub fn age_minutes(&self, now_ms: i64) -> Option<f64> {
         self.last_seen_ms.map(|t| (now_ms - t).max(0) as f64 / 60_000.0)
     }
@@ -161,9 +157,6 @@ pub struct PhoneUpdate {
 fn apply(state: &AppState, grace_ms: i64, found: Option<Ipv4Addr>) {
     let now = now_ms();
     let update = state.tracker.lock().unwrap().phone_probe(now, found.map(|ip| ip.octets()[3]), grace_ms);
-    if found.is_some() {
-        state.presfilter.lock().unwrap().phone(now);
-    }
     if let Some(transition) = update.arrived {
         if let Err(e) = state.sink.append(presence_event(DEVICE, transition)) {
             eprintln!("presence event: {e}");

@@ -523,3 +523,31 @@ enabled = true", &[("house", 3.0)], &[]);
     assert_eq!(s.open(), vec!["wohnzimmer"]);
     assert_eq!(alt_events(&s, "open"), vec!["wohnzimmer"]);
 }
+
+#[test]
+fn the_alternative_v3_detector_leaves_every_live_event_and_open_room_identical() {
+    let live: &[(&str, f64)] = &[("house", 3.0), ("wohnzimmer", 3.0), ("kueche", 50.0)];
+    let alt: &[(&str, f64)] = &[("house", 1.0), ("wohnzimmer", 50.0), ("kueche", 1.0)];
+    let run = |extra: &str| {
+        let mut s = alt_sim(extra, live, alt);
+        let mut trace = Vec::new();
+        for pattern in [[0.3, 0.0, 0.2], [0.0, 0.0, 0.0], [0.0, 0.2, 0.3]] {
+            s.drops(pattern, 10);
+            for _ in 0..70 {
+                s.minute(&[20.0, 20.0, 20.0]);
+                let mut view = s.w.view("wohnzimmer", s.t);
+                view.as_object_mut().unwrap().remove("shadow_v3");
+                trace.push((s.open(), view));
+            }
+        }
+        let events: Vec<_> = s.events.iter().filter(|e| e.kind != "window_shadow" || e.detail["detector"] != "v3_alt").map(|e| (e.kind, e.room.clone(), e.detail.clone())).collect();
+        (events, trace, alt_events(&s, "open").len())
+    };
+    let (off_events, off_trace, off_alt) = run("");
+    let (on_events, on_trace, on_alt) = run("[window.shadow]\nenabled = true\nroom_z = 1.5");
+    assert!(off_events.iter().any(|e| e.0 == "window_open"));
+    assert_eq!(off_alt, 0);
+    assert!(on_alt > 0);
+    assert_eq!(off_events, on_events);
+    assert_eq!(off_trace, on_trace);
+}

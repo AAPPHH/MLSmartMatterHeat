@@ -150,7 +150,7 @@ fn replay(dump: &Dump, config: &Config, from_ms: i64, to_ms: i64, with_trace: bo
     while now <= to_ms {
         let inside = |spans: &[(i64, i64)]| spans.iter().any(|a| a.0 <= now && now < a.1);
         let away = inside(&dump.away);
-        let ctx = (away, away && dump.fresh.as_deref().map_or(true, inside));
+        let ctx = (away, away && dump.fresh.as_deref().is_none_or(inside));
         if ctx != ctx_now {
             ctx_now = ctx;
             w.set_context(config.rooms.iter().map(|r| (r.name.clone(), RoomCtx { hold: false, away: ctx.0, away_fresh: ctx.1 })));

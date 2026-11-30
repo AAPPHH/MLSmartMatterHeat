@@ -398,8 +398,7 @@ impl Presence {
     }
 
     pub fn occupancy(&self, config: &Config) -> Occupancy<'_> {
-        let stale_power = self.away && self.contact_age_minutes.is_some_and(|a| a > config.presence_timeout_minutes);
-        if (!self.away && self.contact_age_minutes.is_some_and(|a| a > config.still_contact_timeout_minutes)) || (matches!(self.power, Some(Power::Saver | Power::Offbody)) && !stale_power) {
+        if (!self.away && self.contact_age_minutes.is_some_and(|a| a > config.still_contact_timeout_minutes)) || matches!(self.power, Some(Power::Saver | Power::Offbody)) {
             return Occupancy::Unknown;
         }
         if self.away {
@@ -532,7 +531,7 @@ pub enum Transition {
     Arrived,
 }
 
-const HEARTBEAT_REGULAR_GAP_MS: i64 = 90 * 60_000;
+const HEARTBEAT_REGULAR_GAP_MS: i64 = 60 * 60_000;
 const HEARTBEAT_NEW_DELIVERY_MS: i64 = 10 * 60_000;
 const HEARTBEAT_MIN_STREAK: u32 = 3;
 
@@ -556,39 +555,13 @@ pub struct Tracker {
     phone: PhoneLink,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Sample {
-    pub ts: i64,
-    pub received_ms: i64,
-    pub away: bool,
-    pub motion: Option<Motion>,
-    pub power: Option<Power>,
-    pub heartbeat: Option<bool>,
-}
-
 impl Tracker {
-    pub fn ingest(&mut self, device: &str, sample: Sample, guard_minutes: f64) -> Vec<(String, Transition)> {
-        let mut out: Vec<(String, Transition)> = if sample.away { Vec::new() } else { self.poll(sample.ts, guard_minutes, None) };
-        out.extend(self.observe(device, sample.ts, sample.away, sample.motion, sample.power).map(|t| (device.to_string(), t)));
-        if let Some(leaving) = sample.heartbeat {
-            self.note_heartbeat(device, sample.ts, sample.received_ms, leaving);
-        }
-        out
-    }
-
     pub fn observe(&mut self, device: &str, ts: i64, away: bool, motion: Option<Motion>, power: Option<Power>) -> Option<Transition> {
-        let seen = self.phone.last_seen_ms();
         let t = self.devices.entry(device.to_string()).or_default();
         if ts < t.last_ts {
             return None;
         }
-        if !away && t.confirmed && t.away_since.is_some_and(|s| ts <= s) {
-            return None;
-        }
         t.last_ts = ts;
-        if away && seen.is_some_and(|s| ts <= s) {
-            return None;
-        }
         t.last_home = !away;
         t.leaving = false;
         if !away {
@@ -618,23 +591,13 @@ impl Tracker {
         t.leaving = leaving;
     }
 
-    pub fn warm(&mut self, history: &[crate::storage::StateRow], now_ms: i64, guard_minutes: f64) {
-        for h in history {
-            let _ = self.observe(&h.device, h.ts, h.away, h.motion, h.power);
-            self.note_heartbeat(&h.device, h.ts, h.received_ms, false);
-        }
-        self.devices.values_mut().for_each(|t| t.contact_ms = t.contact_ms.max(now_ms));
-        drop(self.poll(now_ms, guard_minutes, None));
-    }
-
     pub fn phone_probe(&mut self, now_ms: i64, found: Option<u8>, grace_ms: i64) -> PhoneUpdate {
         let before = self.phone.vouch;
         self.phone.note(now_ms, found, grace_ms);
-        let was_away = self.phone.vouch && self.devices.values().any(|t| t.confirmed);
-        if was_away || (found.is_some() && self.phone.vouch) {
+        let arrived = (self.phone.vouch && self.devices.values().any(|t| t.confirmed)).then(|| {
             self.devices.values_mut().for_each(|t| (t.confirmed, t.away_since, t.moved, t.silent) = (false, None, false, false));
-        }
-        let arrived = was_away.then_some(Transition::Arrived);
+            Transition::Arrived
+        });
         PhoneUpdate { arrived, changed: (self.phone.vouch != before).then_some(self.phone.vouch) }
     }
 
@@ -648,12 +611,9 @@ impl Tracker {
         }
         let mut out = Vec::new();
         if let Some(silence) = silence_minutes {
-            let seen = self.phone.last_seen_ms();
-            for (device, t) in self.devices.iter_mut().filter(|(_, t)| !t.confirmed && t.contact_ms > 0 && (t.last_home || t.leaving)) {
-                let regular = t.streak >= HEARTBEAT_MIN_STREAK;
-                if regular && (now_ms - t.contact_ms.max(seen.unwrap_or(0))) as f64 >= silence * 60_000.0 {
-                    let since = (*t.away_since.get_or_insert(t.last_ts)).max(seen.unwrap_or(0));
-                    t.away_since = Some(since);
+            for (device, t) in self.devices.iter_mut().filter(|(_, t)| !t.confirmed && t.streak >= HEARTBEAT_MIN_STREAK && (t.last_home || t.leaving)) {
+                if (now_ms - t.contact_ms) as f64 >= silence * 60_000.0 {
+                    let since = *t.away_since.get_or_insert(t.last_ts);
                     t.confirmed = true;
                     t.silent = true;
                     out.push((device.clone(), Transition::Left { since }));
@@ -1514,16 +1474,6 @@ home_setpoint = 20.0
         assert!(boost_away.iter().all(|a| *a));
         let silent = device("flur", 500.0, Some(Motion::Still), None, false, 240.0).unwrap();
         assert_eq!(silent.occupancy(&config), Occupancy::Unknown);
-    }
-
-    #[test]
-    fn a_confirmed_away_is_not_vetoed_by_a_stale_offbody_or_saver_state_but_a_fresh_one_still_is() {
-        let config = Config::parse("").unwrap();
-        for power in [Power::Offbody, Power::Saver] {
-            let occupancy = |contact: f64| device("flur", 500.0, Some(Motion::Still), Some(power), true, contact).unwrap().occupancy(&config) == Occupancy::Away;
-            assert!(occupancy(config.presence_timeout_minutes + 30.0));
-            assert!(!occupancy(config.presence_timeout_minutes - 10.0));
-        }
     }
 
     #[test]

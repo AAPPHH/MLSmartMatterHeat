@@ -654,11 +654,18 @@ fn record_scan(state: &AppState, body: &ScanBody, received: i64, room: Option<&(
     }
     let pairs: Vec<(String, i32)> = body.aps.iter().map(|a| (a.bssid.clone(), a.rssi)).collect();
     let matched = state.watchmatch.scan_match(&body.device, body.ts, received, &pairs);
-    let sample = crate::rules::Sample { ts: body.ts, received_ms: received, away: body.away, motion: body.motion, power: body.power, heartbeat: body.info.as_ref().filter(|i| i.hb).map(|i| i.leaving) };
     if !state.watchmatch.is_anchor(&body.device) {
         state.presfilter.lock().unwrap().watch(body.ts, received, body.away, body.bedtime, body.motion, body.power);
     }
-    let transitions = state.tracker.lock().unwrap().ingest(&body.device, sample, state.config.away_guard_minutes);
+    let transitions = {
+        let mut tracker = state.tracker.lock().unwrap();
+        let mut out: Vec<(String, crate::rules::Transition)> = if body.away { Vec::new() } else { tracker.poll(body.ts, state.config.away_guard_minutes, None) };
+        out.extend(tracker.observe(&body.device, body.ts, body.away, body.motion, body.power).map(|t| (body.device.clone(), t)));
+        if let Some(info) = body.info.as_ref().filter(|i| i.hb) {
+            tracker.note_heartbeat(&body.device, body.ts, received, info.leaving);
+        }
+        out
+    };
     for (device, t) in transitions {
         let mut event = presence_event(&device, t);
         if t == crate::rules::Transition::Arrived {
