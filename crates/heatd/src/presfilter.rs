@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use chrono::{Datelike, Timelike};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const MIN: i64 = 60_000;
 const HOME_AWAKE: usize = 0;
@@ -22,9 +22,16 @@ struct Silence {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct Contact {
+    edges: Vec<f64>,
+    lr: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct PhoneEvidence {
     pub eps_seen: f64,
-    pub stall_min: f64,
+    pub hold_min: f64,
+    pub damp_min: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,7 +53,7 @@ struct Raw {
     prior: Vec<Vec<[f64; 3]>>,
     emit: HashMap<String, HashMap<String, [f64; 3]>>,
     silence: Silence,
-    silence_phone: Silence,
+    contact: Contact,
     phone: PhoneEvidence,
     cost: Cost,
     log_every_min: f64,
@@ -61,7 +68,7 @@ pub struct Model {
     prior: Vec<Vec<[f64; 3]>>,
     emit: HashMap<String, HashMap<String, [f64; 3]>>,
     silence: Silence,
-    silence_phone: Silence,
+    contact: Contact,
     phone: PhoneEvidence,
     pub cost: Cost,
     pub log_every_min: f64,
@@ -81,18 +88,31 @@ impl Model {
                 trans[from][to] = Some(coef);
             }
         }
-        if raw.prior.len() != 2 || raw.prior.iter().any(|d| d.len() != 24) || [&raw.silence, &raw.silence_phone].iter().any(|t| t.p.len() != t.edges.len()) {
+        let c = &raw.contact;
+        let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+        let sorted = |v: &[f64]| v.windows(2).all(|w| w[0] < w[1]);
+        if raw.prior.len() != 2 || raw.prior.iter().any(|d| d.len() != 24) || raw.silence.p.len() != raw.silence.edges.len() || c.lr.len() != c.edges.len() {
             return Err(anyhow!("presfilter: bad prior or silence table"));
+        }
+        if !finite(&raw.silence.edges) || !finite(&c.edges) || !finite(&c.lr) || !sorted(&raw.silence.edges) || !sorted(&c.edges) || c.lr.iter().any(|v| *v <= 0.0) || raw.silence.p.iter().flatten().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(anyhow!("presfilter: silence or contact table out of range"));
+        }
+        let (ph, k) = (&raw.phone, &raw.cost);
+        if !(1.0..=168.0).contains(&raw.lookback_h) || !(raw.temper > 0.0 && raw.temper <= 4.0) || !raw.exit_logit.is_finite() || !(ph.eps_seen > 0.0 && ph.eps_seen < 1.0) || !(0.0..=240.0).contains(&ph.hold_min) || !(ph.damp_min > 0.0 && ph.damp_min.is_finite()) || !(raw.log_every_min > 0.0 && raw.log_every_min.is_finite()) {
+            return Err(anyhow!("presfilter: parameter out of range"));
+        }
+        if [k.false_away, k.miss_away, k.false_sleep, k.miss_sleep].iter().any(|v| !v.is_finite() || *v <= 0.0) || !k.sleep_margin.is_finite() || k.sleep_margin < 0.0 {
+            return Err(anyhow!("presfilter: cost out of range"));
         }
         for (name, cats) in [("away", &["0", "1"][..]), ("bedtime", &["0", "1", "n"]), ("motion", &["still", "moving", "mixed", "n"]), ("power", &["normal", "doze", "offbody", "n"])] {
             if raw.emit.get(name).is_none_or(|t| cats.iter().any(|c| !t.contains_key(*c))) {
                 return Err(anyhow!("presfilter: emission table {name} incomplete"));
             }
         }
-        if raw.silence.p.is_empty() || raw.silence_phone.p.is_empty() {
+        if raw.silence.p.is_empty() || raw.contact.lr.is_empty() {
             return Err(anyhow!("presfilter: empty silence table"));
         }
-        Ok(Self { lookback_min: (raw.lookback_h * 60.0) as i64, temper: raw.temper, exit_logit: raw.exit_logit, trans, prior: raw.prior, emit: raw.emit, silence: raw.silence, silence_phone: raw.silence_phone, phone: raw.phone, cost: raw.cost, log_every_min: raw.log_every_min })
+        Ok(Self { lookback_min: (raw.lookback_h * 60.0) as i64, temper: raw.temper, exit_logit: raw.exit_logit, trans, prior: raw.prior, emit: raw.emit, silence: raw.silence, contact: raw.contact, phone: raw.phone, cost: raw.cost, log_every_min: raw.log_every_min })
     }
 
     fn step_matrix(&self, features: &[f64; FEATURES], phone_active: bool) -> [[f64; 3]; 3] {
@@ -119,8 +139,18 @@ impl Model {
         out.map(|v| v.powf(self.temper))
     }
 
-    fn silence_row(&self, table: &Silence, gap_min: f64) -> [f64; 3] {
-        table.p[table.edges.iter().rposition(|e| *e <= gap_min).unwrap_or(0)]
+    fn silence_row(&self, gap_min: f64) -> [f64; 3] {
+        self.silence.p[self.silence.edges.iter().rposition(|e| *e <= gap_min).unwrap_or(0)]
+    }
+
+    fn contact_lr(&self, gap_min: f64) -> f64 {
+        self.contact.lr[self.contact.edges.iter().rposition(|e| *e <= gap_min).unwrap_or(0)]
+    }
+
+    pub fn set_hold_min(&mut self, minutes: f64) {
+        if minutes.is_finite() && (0.0..=240.0).contains(&minutes) {
+            self.phone.hold_min = minutes;
+        }
     }
 }
 
@@ -193,7 +223,6 @@ pub struct Posterior {
     pub p: [f64; 3],
     pub silence_min: Option<f64>,
     pub phone_age_min: Option<f64>,
-    pub contact_ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -205,7 +234,7 @@ pub struct Decision {
 impl Posterior {
     pub fn decide(&self, cost: &Cost, prev: Option<Decision>) -> Decision {
         let [awake, asleep, away] = self.p;
-        let is_away = self.contact_ok && away * cost.miss_away > (awake + asleep) * cost.false_away;
+        let is_away = away * cost.miss_away > (awake + asleep) * cost.false_away;
         let gain = asleep * cost.miss_sleep - awake * cost.false_sleep;
         let bar = if prev.is_some_and(|d| d.asleep) { -cost.sleep_margin } else { cost.sleep_margin };
         Decision { away: is_away, asleep: !is_away && gain > bar }
@@ -215,15 +244,17 @@ impl Posterior {
 pub struct Filter {
     model: Model,
     bins: BTreeMap<i64, Bin>,
-    sightings: BTreeMap<i64, ()>,
+    sightings: BTreeSet<i64>,
+    phone_ever: bool,
     last_sight_ms: Option<i64>,
     last_recv_ms: Option<i64>,
+    ckpt: Option<(i64, [f64; 3])>,
     fixed_offset_min: Option<i64>,
 }
 
 impl Filter {
     pub fn new(model: Model) -> Self {
-        Self { model, bins: BTreeMap::new(), sightings: BTreeMap::new(), last_sight_ms: None, last_recv_ms: None, fixed_offset_min: None }
+        Self { model, bins: BTreeMap::new(), sightings: BTreeSet::new(), phone_ever: false, last_sight_ms: None, last_recv_ms: None, ckpt: None, fixed_offset_min: None }
     }
 
     pub fn with_fixed_offset(mut self, minutes: i64) -> Self {
@@ -250,11 +281,18 @@ impl Filter {
         [1.0, x.sin(), x.cos(), (2.0 * x).sin(), (2.0 * x).cos(), f64::from(u8::from(weekend))]
     }
 
+    fn prior_at(&self, minute: i64) -> [f64; 3] {
+        let (mod_day, weekend) = self.local(minute);
+        self.model.prior[usize::from(weekend)][(mod_day / 60) as usize]
+    }
+
     pub fn watch(&mut self, ts_ms: i64, received_ms: i64, away: bool, bedtime: Option<bool>, motion: Option<Motion>, power: Option<Power>) {
-        self.bins.entry(ts_ms.div_euclid(MIN)).or_default().add(away, bedtime, motion, power);
+        let minute = ts_ms.div_euclid(MIN);
         self.last_recv_ms = self.last_recv_ms.max(Some(received_ms));
-        let floor = received_ms.div_euclid(MIN) - self.model.lookback_min - 60;
-        self.bins = self.bins.split_off(&floor);
+        if self.ckpt.is_some_and(|(c, _)| minute <= c) {
+            return;
+        }
+        self.bins.entry(minute).or_default().add(away, bedtime, motion, power);
     }
 
     pub fn warm(&mut self, history: &[StateRow], now_ms: i64) {
@@ -264,23 +302,52 @@ impl Filter {
     }
 
     pub fn phone(&mut self, now_ms: i64) {
-        self.sightings.insert(now_ms.div_euclid(MIN), ());
+        self.phone_ever = true;
         self.last_sight_ms = self.last_sight_ms.max(Some(now_ms));
-        let floor = now_ms.div_euclid(MIN) - self.model.lookback_min - 60;
-        self.sightings = self.sightings.split_off(&floor);
+        let minute = now_ms.div_euclid(MIN);
+        if self.ckpt.is_none_or(|(c, _)| minute > c) {
+            self.sightings.insert(minute);
+        }
     }
 
-    pub fn posterior(&self, now_ms: i64) -> Posterior {
+    pub fn phone_events(&mut self, events: &[(i64, bool)], now_ms: i64) {
+        let hold = (self.model.phone.hold_min * MIN as f64) as i64;
+        let mut open: Option<i64> = None;
+        for (ts, present) in events {
+            if *present {
+                open.get_or_insert(*ts);
+            } else {
+                let start = open.take().unwrap_or(ts - hold);
+                self.phone_span(start, (ts - hold).max(start));
+            }
+        }
+        if let Some(start) = open {
+            self.phone_span(start, now_ms.max(start));
+        }
+    }
+
+    fn phone_span(&mut self, from_ms: i64, to_ms: i64) {
+        let step = ((self.model.phone.hold_min * MIN as f64 / 2.0) as i64).max(MIN);
+        let mut t = from_ms;
+        while t < to_ms {
+            self.phone(t);
+            t += step;
+        }
+        self.phone(to_ms);
+    }
+
+    fn held(&self, minute: i64, hold: i64) -> bool {
+        match (self.sightings.range(..=minute).next_back(), self.sightings.range(minute..).next()) {
+            (Some(a), Some(b)) => b - a <= hold,
+            _ => false,
+        }
+    }
+
+    fn pass(&self, from: i64, mut alpha: [f64; 3], to: i64) -> [f64; 3] {
         let m = &self.model;
-        let now = now_ms.div_euclid(MIN);
-        let lo = now - m.lookback_min;
-        let (mod_day, weekend) = self.local(lo);
-        let mut alpha = m.prior[usize::from(weekend)][(mod_day / 60) as usize];
-        let seen = [1.0, 1.0, m.phone.eps_seen];
-        let stalled = self.last_recv_ms.zip(self.last_sight_ms).is_some_and(|(r, s)| (s - r) as f64 > m.phone.stall_min * MIN as f64);
-        let phone_active = !stalled && self.last_sight_ms.is_some_and(|t| (now_ms - t) as f64 <= (m.lookback_min * MIN) as f64);
-        for minute in lo + 1..=now {
-            let step = m.step_matrix(&self.features(minute), phone_active);
+        let hold = m.phone.hold_min.ceil() as i64;
+        for minute in from + 1..=to {
+            let step = m.step_matrix(&self.features(minute), self.phone_ever);
             let mut next = [0.0; 3];
             for (to, slot) in next.iter_mut().enumerate() {
                 *slot = (0..3).map(|from| alpha[from] * step[from][to]).sum();
@@ -289,22 +356,56 @@ impl Filter {
                 let e = m.emission(bin);
                 next.iter_mut().zip(e).for_each(|(a, e)| *a *= e);
             }
-            if self.sightings.contains_key(&minute) {
-                next.iter_mut().zip(seen).for_each(|(a, e)| *a *= e);
-            }
             alpha = normalize(next);
+            if self.sightings.contains(&minute) || self.held(minute, hold) {
+                alpha = cap_away(alpha, m.phone.eps_seen);
+            }
         }
+        alpha
+    }
+
+    pub fn posterior(&mut self, now_ms: i64) -> Posterior {
+        let now = now_ms.div_euclid(MIN);
+        let lo = now - self.model.lookback_min;
+        if self.ckpt.is_none() {
+            let first = self.bins.keys().next().copied().into_iter().chain(self.sightings.iter().next().copied()).min();
+            let start = first.map_or(lo, |e| e - 1);
+            self.ckpt = Some((start, self.prior_at(start)));
+        }
+        let (cm, ca) = self.ckpt.unwrap();
+        if lo > cm {
+            let folded = self.pass(cm, ca, lo);
+            self.ckpt = Some((lo, folded));
+            self.bins = self.bins.split_off(&(lo + 1));
+            let keep = self.sightings.range(..=lo).next_back().copied().unwrap_or(lo + 1);
+            self.sightings = self.sightings.split_off(&keep);
+        }
+        let (cm, ca) = self.ckpt.unwrap();
+        let mut alpha = self.pass(cm, ca, now);
+        let m = &self.model;
         let phone_age_min = self.last_sight_ms.map(|t| (now_ms - t).max(0) as f64 / MIN as f64);
         let silence_min = self.last_recv_ms.map(|t| (now_ms - t).max(0) as f64 / MIN as f64);
-        if let Some(gap) = silence_min.filter(|_| !stalled) {
-            let row = match phone_age_min.filter(|a| *a <= m.lookback_min as f64) {
-                Some(age) => m.silence_row(&m.silence_phone, gap.min(age)),
-                None => m.silence_row(&m.silence, gap),
-            };
-            alpha.iter_mut().zip(row).for_each(|(a, r)| *a *= r);
+        if phone_age_min.is_some_and(|a| a <= m.phone.hold_min) {
+            alpha = cap_away(alpha, m.phone.eps_seen);
         }
-        Posterior { p: normalize(alpha), silence_min, phone_age_min, contact_ok: silence_min.is_some() && !stalled }
+        if let Some(gap) = silence_min {
+            let row = m.silence_row(gap);
+            alpha = match phone_age_min {
+                Some(age) => {
+                    let excess = self.last_sight_ms.zip(self.last_recv_ms).map_or(0.0, |(s, r)| (s - r).max(0) as f64 / MIN as f64);
+                    let weight = 1.0 / (1.0 + (excess / m.phone.damp_min).powi(2));
+                    [alpha[0] * row[0], alpha[1] * row[1], alpha[2] * row[0] * m.contact_lr(gap.min(age)).powf(weight)]
+                }
+                None => [alpha[0] * row[0], alpha[1] * row[1], alpha[2] * row[2]],
+            };
+        }
+        Posterior { p: normalize(alpha), silence_min, phone_age_min }
     }
+}
+
+fn cap_away(alpha: [f64; 3], eps: f64) -> [f64; 3] {
+    let a = normalize(alpha);
+    normalize([a[0], a[1], a[2].min(eps)])
 }
 
 fn normalize(v: [f64; 3]) -> [f64; 3] {
@@ -321,12 +422,17 @@ pub struct Shadow {
 }
 
 impl Shadow {
-    pub fn load(cfg: &FilterSection) -> Self {
+    pub fn load(cfg: &FilterSection, hold_min: Option<f64>) -> Self {
         if !cfg.enabled {
             return Self::default();
         }
         match std::fs::read_to_string(&cfg.model_path).map_err(anyhow::Error::from).and_then(|t| Model::parse(&t)) {
-            Ok(model) => Self { filter: Some(Filter::new(model)), ..Self::default() },
+            Ok(mut model) => {
+                if let Some(h) = hold_min {
+                    model.set_hold_min(h);
+                }
+                Self { filter: Some(Filter::new(model)), ..Self::default() }
+            }
             Err(e) => {
                 eprintln!("presfilter: disabled, {e:#}");
                 Self::default()
@@ -362,8 +468,18 @@ impl Shadow {
         }
     }
 
+    pub fn phone_events(&mut self, events: &[(i64, bool)], now_ms: i64) {
+        if let Some(f) = self.filter.as_mut() {
+            f.phone_events(events, now_ms);
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.filter.is_some()
+    }
+
     pub fn step(&mut self, now_ms: i64, live: Option<(bool, bool)>) -> Option<lake::Event> {
-        let filter = self.filter.as_ref()?;
+        let filter = self.filter.as_mut()?;
         if now_ms - self.last_calc_ms < MIN {
             return None;
         }

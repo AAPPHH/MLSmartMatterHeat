@@ -298,7 +298,7 @@ async fn serve(config: Config) -> Result<()> {
         commanded: Default::default(),
         explorer: Arc::new(std::sync::Mutex::new(explore::Explorer::new(config.exploration_seed.unwrap_or_else(|| lake::now_us() as u64)))),
         tracker: Default::default(),
-        presfilter: Arc::new(std::sync::Mutex::new(presfilter::Shadow::load(&config.presence.filter))),
+        presfilter: Arc::new(std::sync::Mutex::new(presfilter::Shadow::load(&config.presence.filter, config.presence.phone.as_ref().map(|p| p.absent_grace_min)))),
         batch_seq: Arc::new(std::sync::atomic::AtomicU64::new(lake::now_us() as u64)),
         config,
     };

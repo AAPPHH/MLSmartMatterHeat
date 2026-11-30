@@ -1,11 +1,11 @@
 import csv
 import numpy as np
 import pytest
-from heattrain.presfilter import MIN, PRESFILTER, Clock, Dump, Reference, W, fit, labels, sleep_episodes, stream
+from heattrain.presfilter import EXPORT as EXPORT_CFG, MIN, PRESFILTER, Clock, Dump, PyFilter, W, feed, fit, labels, sleep_episodes
 
 DAY = 1440 * MIN
 T0 = 1_700_000_000_000 // DAY * DAY
-CFG = dict(PRESFILTER, fit_from="2023-11-14T00:00:00+00:00", fit_to="2023-11-24T00:00:00+00:00", timezone="UTC", temper_grid=[1.0], exit_grid=[1.0, 0.01], l2_grid=[100.0], cv_folds=2)
+CFG = dict(PRESFILTER, fit_from="2023-11-14T00:00:00+00:00", fit_to="2023-11-24T00:00:00+00:00", timezone="UTC", temper_grid=[1.0], exit_grid=[1.0, 0.01], l2_grid=[100.0], cv_folds=2, eval_every=30)
 
 
 def write_dump(path, days=10):
@@ -66,20 +66,73 @@ def test_fitted_model_has_calibrated_tables(fitted):
     for s in "012":
         assert set(model["trans"][s]) == {d for d in "012" if d != s}
     assert all(abs(sum(row) - 1.0) < 1e-9 for day in model["prior"] for row in day)
-    p = np.array(model["silence_phone"]["p"])
-    assert np.all(np.diff(p[:, 2] / p[:, :2].max(1))[1:] >= -1e-9)
-    assert model["silence_phone"]["phone_minutes"] > 0
+    lr = np.array(model["contact"]["lr"])
+    assert np.all(np.diff(lr) >= -1e-9) and lr.max() <= CFG["contact_max_lr"] + 1e-9
+    assert model["contact"]["phone_minutes"] > 0
+    assert model["phone"]["hold_min"] == 20.0
 
 
-def test_reference_matches_the_streaming_filter_and_never_flags_a_home_phone_day(fitted):
+def replay(model, dump, clock, minutes, sight_every=1):
+    f = PyFilter(model, clock)
+    events = feed(dump, sight_every)
+    out, k = {}, 0
+    for minute in minutes:
+        while k < len(events) and events[k][0] <= minute * MIN:
+            t, kind, r = events[k]
+            f.watch(r["ts"], t, r) if kind == 0 else f.phone(t)
+            k += 1
+        out[minute] = f.posterior(minute * MIN)
+    return out
+
+
+def test_filter_never_flags_a_home_phone_day_even_with_sparse_sightings(fitted):
     path, model, _ = fitted
     dump = Dump(path)
-    clock = Clock("UTC")
     lo = T0 // MIN
-    post = stream(model, np.zeros(10 * 1440, dtype=int), lo, dump, clock)
-    ref = Reference(model, clock)
-    for minute in (7 * 1440 + 600, 8 * 1440 + 700):
-        t = (lo + minute) * MIN
-        assert np.allclose(ref.posterior(dump.rows, dump.phone, t), post[minute], atol=0.15)
-    weekend = 5 * 1440 + 12 * 60
-    assert post[weekend, W] < 0.5
+    weekend = lo + 5 * 1440 + 12 * 60
+    for every in (1, 15, 19):
+        post = replay(model, dump, Clock("UTC"), [weekend], every)
+        assert post[weekend][W] < 0.5, every
+
+
+def test_carry_keeps_a_long_absence_away_beyond_the_lookback(fitted):
+    path, model, _ = fitted
+    dump = Dump(path)
+    dump.rows = [r for r in dump.rows if r["t"] < T0 + 7 * DAY + 9 * 60 * MIN]
+    dump.phone = [t for t in dump.phone if t < T0 + 7 * DAY + 9 * 60 * MIN]
+    lo = T0 // MIN
+    f = PyFilter(model, Clock("UTC"))
+    for r in dump.rows:
+        f.watch(r["ts"], r["t"], r)
+    for t in dump.phone:
+        f.phone(t)
+    away = [f.posterior((lo + 7 * 1440 + 9 * 60 + h * 60) * MIN)[W] for h in (6, 20, 40, 70)]
+    assert away[-1] >= away[1] - 1e-6 and away[-1] > 0.5, away
+
+
+def test_export_builds_the_dump_and_the_phone_gap_truth_from_a_lake(tmp_path):
+    import json
+    import pyarrow as pa
+    from heattrain.presfilter import export_dump
+    base = 1_790_000_000_000
+    ev = []
+    for m in range(0, 600, 10):
+        gone = 200 <= m < 320
+        if not gone:
+            ev.append((base + m * MIN, "watch_state", {"away": False, "motion": "still", "power": "doze", "bedtime": False, "received_ts": (base + m * MIN) * 1000}))
+    ev.append((base + 330 * MIN, "watch_state", {"away": True, "motion": "still", "power": "normal", "received_ts": (base + 340 * MIN) * 1000}))
+    ev += [(base, "phone_presence", {"present": True}), (base + 220 * MIN, "phone_presence", {"present": False}), (base + 340 * MIN, "phone_presence", {"present": True})]
+    ev.sort(key=lambda e: e[0])
+    table = pa.table({"ts": pa.array([e[0] * 1000 for e in ev], pa.timestamp("us", tz="UTC")), "kind": [e[1] for e in ev], "detail": [json.dumps(e[2]) for e in ev]})
+    raw = tmp_path / "lake" / "raw" / "events"
+    raw.mkdir(parents=True)
+    with open(raw / "a.arrows", "wb") as f, pa.ipc.new_stream(f, table.schema) as w:
+        w.write_table(table)
+    labels_path = tmp_path / "labels.json"
+    labels_path.write_text(json.dumps({"absences": {"away": []}}))
+    info = export_dump(tmp_path / "lake", labels_path, tmp_path / "out", dict(EXPORT_CFG, since="2026-09-01T00:00:00+00:00"))
+    assert info["truth"] == 1
+    dump = Dump(tmp_path / "out")
+    start, end = dump.truth[0]
+    assert start == base + 200 * MIN and end == base + 340 * MIN
+    assert len(dump.phone) > 300 and len(dump.rows) > 40
