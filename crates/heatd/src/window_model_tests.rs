@@ -25,6 +25,22 @@ pub fn toy_bundle_with(rooms: &[(&str, u64, f64)], thresholds: &[(&str, f64)]) -
     Bundle::parse(&v.to_string()).unwrap()
 }
 
+pub fn toy_bundle_alt(rooms: &[(&str, u64, f64)], thresholds: &[(&str, f64)], alt: &[(&str, f64)]) -> Bundle {
+    let mut v = toy_json(rooms, 3.0, 0);
+    thresholds.iter().for_each(|(k, t)| v["thresholds"][k] = json!(t));
+    v["thresholds_alt"] = json!(alt.iter().map(|(k, t)| (k.to_string(), json!(t))).collect::<Map<String, Value>>());
+    Bundle::parse(&v.to_string()).unwrap()
+}
+
+#[test]
+fn an_invalid_alternative_threshold_rejects_the_bundle_and_a_missing_one_falls_back() {
+    let mut v = toy_json(&[("a", 5, 1.0)], 3.0, 0);
+    v["thresholds_alt"] = json!({"a": -1.0});
+    assert!(Bundle::parse(&v.to_string()).is_err());
+    let b = toy_bundle_alt(&[("a", 5, 1.0)], &[], &[("a", 7.0)]);
+    assert_eq!((b.threshold_alt("a"), b.threshold_alt("house"), b.threshold("a")), (7.0, 3.0, 50.0));
+}
+
 fn cell(text: &str) -> f64 {
     if text.is_empty() { f64::NAN } else { text.parse().unwrap() }
 }

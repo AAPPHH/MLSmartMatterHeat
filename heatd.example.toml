@@ -162,6 +162,9 @@ prompt_gap_min = 10.0
 prompt_global_gap_min = 30.0
 prompt_max_per_day = 6
 
+[window.shadow]
+enabled = false
+
 [window.fusion]
 enabled = false
 shadow = true

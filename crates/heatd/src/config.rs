@@ -361,6 +361,14 @@ pub struct WindowSection {
     pub prompt_global_gap_min: f64,
     pub prompt_max_per_day: usize,
     pub fusion: WindowFusion,
+    pub shadow: WindowShadow,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct WindowShadow {
+    pub enabled: bool,
+    pub room_z: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -495,6 +503,7 @@ impl Default for WindowSection {
             prompt_global_gap_min: 30.0,
             prompt_max_per_day: 6,
             fusion: WindowFusion::default(),
+            shadow: WindowShadow::default(),
         }
     }
 }

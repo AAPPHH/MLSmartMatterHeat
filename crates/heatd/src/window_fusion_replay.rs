@@ -185,6 +185,9 @@ fn replay(dump: &Dump, config: &Config, from_ms: i64, to_ms: i64, with_trace: bo
 }
 
 fn record(episodes: &mut Vec<Episode>, event: WinEvent, now: i64, shadow: bool) {
+    if event.detail["detector"] == "v3_alt" {
+        return;
+    }
     let room = event.room.clone();
     let kind = match (event.kind, event.detail["state"].as_str()) {
         ("window_shadow", Some("open")) => "window_open",
@@ -624,4 +627,15 @@ fn replay_compare() {
     let d_ok = wb.iter().all(|room| tf(pb, room).0 >= tf(&runs[0], room).0 && tf(pb, room).1 <= tf(&runs[0], room).1);
     println!("(a) {} (b) {} (c) {} (d) {} (e literal) {} (e verified) {} loeo {}", pass(a_ok), pass(b_ok), pass(c_ok), pass(d_ok), pass(extra_ok_confirmed), pass(extra_ok_verified), pass(fold_pass));
     assert!(a_ok && b_ok && c_ok && d_ok && extra_ok_confirmed && fold_pass, "pre-fixed criteria (a)-(e) not all met, see the criteria lines above");
+}
+
+#[test]
+fn the_alternative_v3_shadow_events_never_count_as_replay_episodes() {
+    let event = |kind, detector: &str, state: &str| WinEvent { kind, room: "wohnzimmer".into(), detail: serde_json::json!({"detector": detector, "state": state, "source": "v3", "reason": "r"}) };
+    let mut episodes = Vec::new();
+    record(&mut episodes, event("window_shadow", "v3_alt", "open"), 10, false);
+    assert!(episodes.is_empty());
+    record(&mut episodes, event("window_shadow", "fusion", "open"), 20, true);
+    record(&mut episodes, event("window_shadow", "v3_alt", "close"), 30, true);
+    assert!(episodes.len() == 1 && episodes[0].to.is_none());
 }
