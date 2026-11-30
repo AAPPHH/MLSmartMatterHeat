@@ -465,6 +465,7 @@ resubscribe_gap_s = 3600
             status,
             explorer: Arc::new(Mutex::new(crate::explore::Explorer::new(1))),
             tracker: Default::default(),
+            presfilter: Default::default(),
             boost: Default::default(),
             room_model: Default::default(),
             failsafe: Default::default(),
