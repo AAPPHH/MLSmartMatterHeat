@@ -38,6 +38,7 @@ pub struct AppState {
     pub commanded: Arc<Mutex<crate::rules::Commands>>,
     pub explorer: Arc<Mutex<Explorer>>,
     pub tracker: Arc<Mutex<Tracker>>,
+    pub presfilter: Arc<Mutex<crate::presfilter::Shadow>>,
     pub batch_seq: Arc<AtomicU64>,
     pub watchmatch: WatchMatch,
     pub boost: crate::boost::Boost,
@@ -653,6 +654,9 @@ fn record_scan(state: &AppState, body: &ScanBody, received: i64, room: Option<&(
     }
     let pairs: Vec<(String, i32)> = body.aps.iter().map(|a| (a.bssid.clone(), a.rssi)).collect();
     let matched = state.watchmatch.scan_match(&body.device, body.ts, received, &pairs);
+    if !state.watchmatch.is_anchor(&body.device) {
+        state.presfilter.lock().unwrap().watch(body.ts, received, body.away, body.bedtime, body.motion, body.power);
+    }
     let transitions = {
         let mut tracker = state.tracker.lock().unwrap();
         let mut out: Vec<(String, crate::rules::Transition)> = if body.away { Vec::new() } else { tracker.poll(body.ts, state.config.away_guard_minutes, None) };
@@ -1488,6 +1492,7 @@ mod tests {
             commanded: Default::default(),
             explorer: Arc::new(Mutex::new(crate::explore::Explorer::new(1))),
             tracker: Default::default(),
+            presfilter: Default::default(),
             boost,
             room_model: Default::default(),
             batch_seq: Arc::new(AtomicU64::new(1)),

@@ -47,6 +47,8 @@ pub struct Bundle {
     pub house_clip: f64,
     pub veto_pad_min: i64,
     pub thresholds: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub thresholds_alt: BTreeMap<String, f64>,
     ffill_min: Ffill,
     valid: Valid,
     pub weather_max_age_min: f64,
@@ -60,7 +62,7 @@ impl Bundle {
         if kind != KIND {
             bail!("window bundle {} has kind {kind}, expected {KIND}", raw.get("version").and_then(|v| v.as_str()).unwrap_or("?"));
         }
-        let b: Self = serde_json::from_value(raw).context("window bundle")?;
+        let mut b: Self = serde_json::from_value(raw).context("window bundle")?;
         let positive = [b.since_open_cap, b.house_clip, b.weather_max_age_min, b.ffill_min.temp, b.ffill_min.valve, b.ffill_min.setpoint, b.open_valve_pct + 1.0];
         if b.taus.len() != TAUS || b.taus.iter().chain(&positive).any(|v| !v.is_finite() || *v <= 0.0) || b.horizon_min == 0 || b.rooms.is_empty() || b.veto_pad_min < 0 {
             bail!("window bundle {}: invalid parameters", b.version);
@@ -70,6 +72,7 @@ impl Bundle {
                 bail!("window bundle {}: no valid threshold for {channel}", b.version);
             }
         }
+        b.thresholds_alt.retain(|_, t| t.is_finite() && *t > 0.0);
         for (name, r) in &b.rooms {
             if r.coef.len() != FEATURES || r.coef.iter().chain([&r.intercept, &r.weight]).any(|v| !v.is_finite()) || !r.sigma.is_finite() || r.sigma <= 0.0 {
                 bail!("window bundle {}: invalid model for {name}", b.version);
@@ -84,6 +87,10 @@ impl Bundle {
 
     pub fn threshold(&self, channel: &str) -> f64 {
         self.thresholds.get(channel).copied().unwrap_or(f64::INFINITY)
+    }
+
+    pub fn threshold_alt(&self, channel: &str) -> f64 {
+        self.thresholds_alt.get(channel).copied().unwrap_or_else(|| self.threshold(channel))
     }
 
     fn same_shape(&self, o: &Self) -> bool {
@@ -128,11 +135,15 @@ pub struct Scored {
 
 impl Scored {
     pub fn alarms(&self, bundle: &Bundle) -> Vec<Channel> {
+        self.alarms_by(|channel| bundle.threshold(channel))
+    }
+
+    pub fn alarms_by(&self, threshold: impl Fn(&str) -> f64) -> Vec<Channel> {
         if self.veto {
             return Vec::new();
         }
-        let mut out: Vec<Channel> = self.z.iter().filter(|(name, z)| **z > bundle.threshold(name)).map(|(name, _)| Channel::Room(name.clone())).collect();
-        if self.house > bundle.threshold(HOUSE) {
+        let mut out: Vec<Channel> = self.z.iter().filter(|(name, z)| **z > threshold(name)).map(|(name, _)| Channel::Room(name.clone())).collect();
+        if self.house > threshold(HOUSE) {
             out.insert(0, Channel::House);
         }
         out

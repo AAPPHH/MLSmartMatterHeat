@@ -17,6 +17,7 @@ const LEAD_MS: i64 = 15 * MIN_MS;
 const COUPLE_SUPPORT: f64 = 0.5;
 const THERMOSTAT_CLUSTER: u32 = 513;
 pub const DETECTOR: &str = "v3";
+pub const ALT_DETECTOR: &str = "v3_alt";
 
 pub const LOCAL_TEMPERATURE: &str = "local_temperature";
 pub const PI_HEATING_DEMAND: &str = "pi_heating_demand";
@@ -108,6 +109,13 @@ struct Pulse {
 }
 
 #[derive(Debug, Default)]
+struct AltV3 {
+    since: Option<i64>,
+    closed: Option<i64>,
+    opens: u64,
+}
+
+#[derive(Debug, Default)]
 struct RoomWin {
     fusion: Posterior,
     air: AirRoom,
@@ -116,6 +124,7 @@ struct RoomWin {
     shadow: Option<i64>,
     shadow_opens: u64,
     shadow_indep: Option<i64>,
+    alt: AltV3,
     reference: Reference,
     indep_ms: Option<i64>,
     active: Option<Active>,
@@ -673,8 +682,12 @@ impl Windows {
     }
 
     fn gate(&self, cfg: &WindowSection, room: &str, now: i64, fresh: bool) -> Option<&'static str> {
+        self.gate_after(cfg, room, now, fresh, self.rooms.get(room).and_then(|w| w.last_close).map(|c| c.1))
+    }
+
+    fn gate_after(&self, cfg: &WindowSection, room: &str, now: i64, fresh: bool, closed: Option<i64>) -> Option<&'static str> {
         let w = self.rooms.get(room);
-        if w.and_then(|w| w.last_close).is_some_and(|(_, at)| now - at < mins(cfg.rearm_min)) {
+        if closed.is_some_and(|at| now - at < mins(cfg.rearm_min)) {
             Some("rearm")
         } else if w.and_then(|w| w.decrease_ms).is_some_and(|d| now - d <= mins(cfg.setpoint_guard_min)) {
             Some("setpoint")
@@ -718,6 +731,9 @@ impl Windows {
         let supply = self.rooms.values().any(|r| r.supply.is_some());
         let wx = weather(age);
         let scored = self.det.advance(config, now, wx, supply);
+        if cfg.shadow.enabled {
+            events.extend(self.alt_close(cfg, now));
+        }
         let running = cfg.fusion.enabled || cfg.fusion.shadow;
         let mut ran = false;
         for minute in &scored {
@@ -727,6 +743,9 @@ impl Windows {
             let channels = self.det.bundle().map(|b| minute.alarms(b)).unwrap_or_default();
             if !channels.is_empty() {
                 events.extend(self.alarm(config, minute, &channels, now));
+            }
+            if cfg.shadow.enabled {
+                events.extend(self.alt_open(config, minute, now));
             }
             let idx = minute.ts_ms.div_euclid(MIN_MS);
             if running && self.fusion_min.is_none_or(|c| idx > c) {
@@ -748,24 +767,7 @@ impl Windows {
     fn alarm(&mut self, config: &Config, m: &Scored, channels: &[Channel], now: i64) -> Vec<WinEvent> {
         let cfg = &config.window;
         let Some(bundle) = self.det.bundle().cloned() else { return Vec::new() };
-        let thermostat = |r: &&crate::config::Room| !r.nodes.is_empty();
-        let ground: Vec<&crate::config::Room> = config.rooms.iter().filter(thermostat).filter(|r| !config.building.roof_rooms.contains(&r.name)).collect();
-        let z = |r: &crate::config::Room| m.z.get(&r.name).copied().filter(|v| v.is_finite());
-        let mut targets: Vec<(&crate::config::Room, &Channel)> = Vec::new();
-        for channel in channels {
-            let rooms: Vec<&crate::config::Room> = match channel {
-                Channel::Room(name) => config.rooms.iter().filter(thermostat).filter(|r| &r.name == name).collect(),
-                Channel::House => {
-                    let hot: Vec<&crate::config::Room> = ground.iter().copied().filter(|r| z(r).is_some_and(|v| v >= cfg.room_z)).collect();
-                    if hot.is_empty() { ground.clone() } else { hot }
-                }
-            };
-            for r in rooms {
-                if !targets.iter().any(|t| t.0.name == r.name) {
-                    targets.push((r, channel));
-                }
-            }
-        }
+        let targets = Self::targets(config, m, channels, cfg.room_z);
         let (mut free, mut events, mut shadow_only) = (Vec::new(), Vec::new(), Vec::new());
         let shadow = cfg.fusion.shadow && !cfg.fusion.enabled;
         for (room, channel) in targets {
@@ -805,6 +807,61 @@ impl Windows {
         }
         if !cfg.fusion.enabled {
             events.extend(self.legacy_open(config, now));
+        }
+        events
+    }
+
+    fn targets<'a>(config: &'a Config, m: &Scored, channels: &'a [Channel], room_z: f64) -> Vec<(&'a crate::config::Room, &'a Channel)> {
+        let thermostat = |r: &&crate::config::Room| !r.nodes.is_empty();
+        let ground: Vec<&crate::config::Room> = config.rooms.iter().filter(thermostat).filter(|r| !config.building.roof_rooms.contains(&r.name)).collect();
+        let z = |r: &crate::config::Room| m.z.get(&r.name).copied().filter(|v| v.is_finite());
+        let mut targets: Vec<(&crate::config::Room, &Channel)> = Vec::new();
+        for channel in channels {
+            let rooms: Vec<&crate::config::Room> = match channel {
+                Channel::Room(name) => config.rooms.iter().filter(thermostat).filter(|r| &r.name == name).collect(),
+                Channel::House => {
+                    let hot: Vec<&crate::config::Room> = ground.iter().copied().filter(|r| z(r).is_some_and(|v| v >= room_z)).collect();
+                    if hot.is_empty() { ground.clone() } else { hot }
+                }
+            };
+            for r in rooms {
+                if !targets.iter().any(|t| t.0.name == r.name) {
+                    targets.push((r, channel));
+                }
+            }
+        }
+        targets
+    }
+
+    fn alt_close(&mut self, cfg: &WindowSection, now: i64) -> Vec<WinEvent> {
+        let bundle = self.det.version().unwrap_or("").to_string();
+        self.rooms
+            .iter_mut()
+            .filter(|(_, r)| r.alt.since.is_some_and(|s| now - s >= mins(cfg.hold_min)))
+            .map(|(name, r)| {
+                let since = r.alt.since.take().unwrap_or(now);
+                r.alt.closed = Some(now);
+                WinEvent { kind: lake::kind::WINDOW_SHADOW, room: name.clone(), detail: json!({"room": name, "state": "close", "detector": ALT_DETECTOR, "bundle": bundle, "open_minutes": (now - since) as f64 / MIN_MS as f64}) }
+            })
+            .collect()
+    }
+
+    fn alt_open(&mut self, config: &Config, m: &Scored, now: i64) -> Vec<WinEvent> {
+        let cfg = &config.window;
+        let Some(bundle) = self.det.bundle().cloned() else { return Vec::new() };
+        let channels = m.alarms_by(|c| bundle.threshold_alt(c));
+        let mut events = Vec::new();
+        for (room, channel) in Self::targets(config, m, &channels, cfg.shadow.room_z.unwrap_or(cfg.room_z)) {
+            let w = self.rooms.get(&room.name);
+            if w.is_some_and(|w| w.alt.since.is_some()) || self.gate_after(cfg, &room.name, now, cfg.fusion.enabled, w.and_then(|w| w.alt.closed)).is_some() {
+                continue;
+            }
+            let name = match channel { Channel::House => "house", Channel::Room(n) => n };
+            let r = self.rooms.entry(room.name.clone()).or_default();
+            r.alt.since = Some(now);
+            r.alt.opens += 1;
+            let z = m.z.get(&room.name).copied().filter(|v| v.is_finite());
+            events.push(WinEvent { kind: lake::kind::WINDOW_SHADOW, room: room.name.clone(), detail: json!({"room": room.name, "state": "open", "detector": ALT_DETECTOR, "channel": name, "z": z, "house": m.house, "threshold": bundle.threshold_alt(name), "live_threshold": bundle.threshold(name), "bundle": bundle.version, "reason": m.reason(&bundle, &room.name, channel)}) });
         }
         events
     }
@@ -984,6 +1041,7 @@ impl Windows {
             "text": r.fusion.reason(a.is_some()),
             "fusion": r.fusion.view(a.is_some() || r.shadow.is_some()),
             "shadow": json!({"open": r.shadow.is_some(), "since_ts": r.shadow, "opens": r.shadow_opens}),
+            "shadow_v3": json!({"open": r.alt.since.is_some(), "since_ts": r.alt.since, "opens": r.alt.opens}),
         })
     }
 

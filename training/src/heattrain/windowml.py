@@ -681,6 +681,11 @@ class RoomEvaluator:
             thr.setdefault(ch, med * q[ch])
         return thr, q, med
 
+    def calibrated(self, S, thr, q):
+        labelled = {ch for w in self.gt for ch in w["channels"] if ch != "house" and q[ch] > 0}
+        weak = sorted(ch for ch in labelled if thr[ch] < q[ch])
+        return {ch: q[ch] if ch in weak else v for ch, v in thr.items()}, weak
+
     def detection(self, S, thr):
         out = {}
         for w in self.gt:
@@ -710,6 +715,7 @@ class RoomEvaluator:
 
     def run(self, S, res, sig, reason):
         thr, q, med = self.thresholds(S)
+        alt, weak = self.calibrated(S, thr, q)
         det = self.detection(S, thr)
         al = self.alarms(S, thr)
         days = float(np.isfinite(np.where(self.excl, np.nan, np.vstack(list(S.values())))).any(axis=0).sum()) / 1440.0
@@ -722,7 +728,7 @@ class RoomEvaluator:
             a["local"] = (utc(g.t[a["start"]]) + timedelta(minutes=g.cfg["utc_offset_min"])).strftime("%m-%d %H:%M")
             a["channels"] = sorted(a["peaks"])
         lat = [d["latency_min"] for d in det.values()]
-        return {"detection": det, "detected_all": all(d["detected"] for d in det.values()), "latency_sum": None if None in lat else sum(lat), "threshold": thr, "ratio_median": med, "quantile": q,
+        return {"detection": det, "detected_all": all(d["detected"] for d in det.values()), "latency_sum": None if None in lat else sum(lat), "threshold": thr, "threshold_alt": alt, "detection_alt": self.detection(S, alt), "weak_channels": weak, "ratio_median": med, "quantile": q,
                 "alarms": al, "extra": len(extra), "alarms_per_day": len(extra) / days if days else None, "days": days, "sigma": sig}
 
 
@@ -892,11 +898,11 @@ def window_bundle(config, lake, models_dir, version=None):
         raise SystemExit(f"window bundle not validated: detected={ {k: d['detected'] for k, d in res['detection'].items()} } ground_rooms={ground}")
     version = version or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     bundle = {"version": version, "kind": "window_room_channels", "horizon_min": c["horizon"], "taus": c["taus"], "feature_names": FEATURE_NAMES, "since_open_cap": c["since_open_cap"], "open_valve_pct": cfg["open_valve_pct"],
-              "valve_guard_min": c["valve_guard_min"], "clip": 1e9, "house_clip": rc["house_clip"], "veto_pad_min": c["veto_pad_min"], "threshold": res["threshold"]["house"], "thresholds": res["threshold"], "merge_min": rc["merge_min"],
+              "valve_guard_min": c["valve_guard_min"], "clip": 1e9, "house_clip": rc["house_clip"], "veto_pad_min": c["veto_pad_min"], "threshold": res["threshold"]["house"], "thresholds": res["threshold"], "thresholds_alt": res["threshold_alt"], "merge_min": rc["merge_min"],
               "ffill_min": cfg["ffill_min"], "valid": cfg["valid"], "weather_max_age_min": cfg["weather_max_age_min"],
               "rooms": {r: {"node": cfg["nodes"][r], "weight": 1.0 if r in ground else 0.0, "coef": coef.tolist(), "intercept": icpt, "sigma": res["sigma"][r]} for r, (coef, icpt, _) in ap.model.items()}}
     meta = {"version": version, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "train_from": utc(grid.t[0]).isoformat(), "train_to": utc(grid.t[-1]).isoformat(), "days": len(grid.days), "minutes": len(grid.t), "rows": ap.rows,
-            "eval": {"detection": res["detection"], "latency_sum": res["latency_sum"], "thresholds": res["threshold"], "non_gt_alarms": res["extra"], "alarms_per_day": res["alarms_per_day"]},
+            "eval": {"detection": res["detection"], "latency_sum": res["latency_sum"], "thresholds": res["threshold"], "thresholds_alt": res["threshold_alt"], "detection_alt": res["detection_alt"], "weak_channels": res["weak_channels"], "non_gt_alarms": res["extra"], "alarms_per_day": res["alarms_per_day"]},
             "alarms": [{"start_local": a["local"], "minutes": int(a["end"] - a["start"]), "channels": a["channels"], "gt": a["gt"], "in_event": a["in_event"], "reason": a["reason"]} for a in res["alarms"]]}
     out = Path(models_dir) / "window" / version
     out.mkdir(parents=True, exist_ok=True)

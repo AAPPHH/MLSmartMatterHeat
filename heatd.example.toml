@@ -43,6 +43,10 @@ neighbours = [
 # sweep_min = 10
 # absent_grace_min = 20
 
+# [presence.filter]
+# enabled = false
+# model_path = "/models/presfilter.json"
+
 [heat_source]
 kind = "oil"
 scope = "central"
@@ -161,6 +165,9 @@ prompt_expire_min = 20.0
 prompt_gap_min = 10.0
 prompt_global_gap_min = 30.0
 prompt_max_per_day = 6
+
+[window.shadow]
+enabled = false
 
 [window.fusion]
 enabled = false

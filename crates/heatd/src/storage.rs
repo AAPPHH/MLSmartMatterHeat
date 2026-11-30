@@ -132,9 +132,11 @@ pub struct DeviceStatus {
 pub struct StateRow {
     pub device: String,
     pub ts: i64,
+    pub received_ms: i64,
     pub away: bool,
     pub motion: Option<Motion>,
     pub power: Option<Power>,
+    pub bedtime: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -239,11 +241,11 @@ impl Storage {
 
     pub fn state_history(&self, since_ms: i64) -> Result<Vec<StateRow>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT device, epoch_ms(ts), coalesce(away, false), motion, power FROM device_state WHERE ts >= epoch_ms(?) ORDER BY ts, received_at")?;
+        let mut stmt = conn.prepare("SELECT device, epoch_ms(ts), coalesce(away, false), motion, power, epoch_ms(received_at), bedtime FROM device_state WHERE ts >= epoch_ms(?) ORDER BY ts, received_at")?;
         let rows = stmt.query_map([since_ms], |r| {
             let motion: Option<String> = r.get(3)?;
             let power: Option<String> = r.get(4)?;
-            Ok(StateRow { device: r.get(0)?, ts: r.get(1)?, away: r.get(2)?, motion: motion.as_deref().and_then(Motion::parse), power: power.as_deref().and_then(Power::parse) })
+            Ok(StateRow { device: r.get(0)?, ts: r.get(1)?, away: r.get(2)?, motion: motion.as_deref().and_then(Motion::parse), power: power.as_deref().and_then(Power::parse), received_ms: r.get(5)?, bedtime: r.get(6)? })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }

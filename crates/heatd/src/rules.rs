@@ -1056,6 +1056,7 @@ pub async fn control_step(state: &AppState, now: NaiveDateTime, now_ms: i64) -> 
         eprintln!("presence: {e}");
         None
     });
+    crate::presfilter::shadow_step(state, now_ms, presence.as_ref());
     let found = state.windows.lock().unwrap().step(&state.config, now_ms, |age_min| state.status.weather_within(lake::now_us(), (age_min * 60e6) as i64));
     found.into_iter().for_each(|e| window_event(state, e));
     let windows = state.windows.lock().unwrap().open_rooms();

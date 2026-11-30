@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::window::*;
-use crate::window_model_tests::{toy_bundle, toy_bundle_with};
+use crate::window_model_tests::{toy_bundle, toy_bundle_alt, toy_bundle_with};
 use serde_json::json;
 
 const MIN: i64 = 60_000;
@@ -389,6 +389,58 @@ fn channel_sim(thresholds: &[(&str, f64)]) -> Sim {
     s
 }
 
+fn alt_sim(extra: &str, thresholds: &[(&str, f64)], alt: &[(&str, f64)]) -> Sim {
+    let mut s = Sim::house(extra);
+    s.w.set_model(toy_bundle_alt(&[("wohnzimmer", 5, 1.0), ("schlafzimmer", 6, 0.3), ("kueche", 8, 1.0)], thresholds, alt));
+    s.run(flat(20.0, 30));
+    s
+}
+
+fn alt_events(s: &Sim, state: &str) -> Vec<String> {
+    s.of("window_shadow").iter().filter(|e| e.detail["detector"] == "v3_alt" && e.detail["state"] == state).map(|e| e.room.clone()).collect()
+}
+
+#[test]
+fn the_alternative_v3_detector_is_off_unless_enabled() {
+    let mut s = alt_sim("", &[("house", 100.0), ("wohnzimmer", 50.0)], &[("wohnzimmer", 3.0)]);
+    s.drops([0.3, 0.0, 0.0], 12);
+    assert!(s.of("window_shadow").is_empty() && s.open().is_empty(), "{:?}", s.events);
+    assert_eq!(s.w.view("wohnzimmer", s.t)["shadow_v3"], json!({"open": false, "since_ts": null, "opens": 0}));
+}
+
+#[test]
+fn the_alternative_v3_detector_opens_in_shadow_with_its_own_thresholds_and_never_touches_the_live_state() {
+    let mut s = alt_sim("[window.shadow]\nenabled = true", &[("house", 100.0), ("wohnzimmer", 50.0)], &[("wohnzimmer", 3.0)]);
+    s.drops([0.3, 0.0, 0.0], 12);
+    assert_eq!(alt_events(&s, "open"), vec!["wohnzimmer"], "{:?}", s.events);
+    assert!(s.open().is_empty() && s.of("window_open").is_empty());
+    let d = &s.of("window_shadow")[0].detail;
+    assert_eq!((d["channel"].as_str(), d["threshold"].as_f64(), d["live_threshold"].as_f64(), d["bundle"].as_str()), (Some("wohnzimmer"), Some(3.0), Some(50.0), Some("toy")));
+    assert_eq!(s.w.view("wohnzimmer", s.t)["shadow_v3"]["open"], json!(true));
+    let opened = s.t;
+    for _ in 0..30 {
+        s.minute(&[5.0, 20.0, 20.0]);
+    }
+    assert_eq!(alt_events(&s, "close"), vec!["wohnzimmer"]);
+    assert!(s.of("window_shadow").iter().any(|e| e.detail["state"] == "close" && e.detail["open_minutes"].as_f64().unwrap() >= 20.0 && s.t - opened >= 20 * MIN));
+}
+
+#[test]
+fn a_stricter_alternative_threshold_stays_silent_while_live_opens() {
+    let mut s = alt_sim("[window.shadow]\nenabled = true", &[("house", 100.0), ("wohnzimmer", 3.0)], &[("wohnzimmer", 50.0)]);
+    s.drops([0.3, 0.0, 0.0], 12);
+    assert_eq!(s.open(), vec!["wohnzimmer"]);
+    assert!(alt_events(&s, "open").is_empty(), "{:?}", s.events);
+}
+
+#[test]
+fn the_alternative_room_level_picks_its_own_rooms_for_a_house_alarm() {
+    let mut s = alt_sim("[window.shadow]\nenabled = true\nroom_z = 100.0", &[("house", 3.0)], &[]);
+    s.drops([0.4, 0.0, 0.05], 8);
+    assert_eq!(s.open(), vec!["wohnzimmer"]);
+    assert_eq!(alt_events(&s, "open"), vec!["wohnzimmer", "kueche"]);
+}
+
 #[test]
 fn a_room_channel_alarm_opens_only_that_room_with_its_reason_in_event_and_prompt() {
     let mut s = channel_sim(&[("house", 100.0), ("wohnzimmer", 3.0)]);
@@ -440,4 +492,62 @@ fn open_ago_covers_the_house_channel_close_and_a_restored_event() {
     assert_eq!(s.w.open_ago_min("schlafzimmer", closed), Some(10.0));
     s.w.note_open("schlafzimmer", closed - 50 * MIN);
     assert_eq!(s.w.open_ago_min("schlafzimmer", closed), Some(10.0));
+}
+
+#[test]
+fn the_alternative_v3_detector_obeys_the_hold_away_setpoint_and_rearm_gates() {
+    let cfg = "[window.shadow]\nenabled = true";
+    let thr = [("house", 100.0), ("wohnzimmer", 50.0)];
+    let alt = [("wohnzimmer", 3.0)];
+    for ctx in [RoomCtx { hold: true, away: false, away_fresh: false }, RoomCtx { hold: false, away: true, away_fresh: true }] {
+        let mut s = alt_sim(cfg, &thr, &alt);
+        s.w.set_context([("wohnzimmer".to_string(), ctx.clone())]);
+        s.drops([0.3, 0.0, 0.0], 12);
+        assert!(alt_events(&s, "open").is_empty(), "{ctx:?} {:?}", s.events);
+    }
+    let mut s = alt_sim(cfg, &thr, &alt);
+    s.w.note_decrease("wohnzimmer", s.t);
+    s.drops([0.3, 0.0, 0.0], 12);
+    assert!(alt_events(&s, "open").is_empty(), "{:?}", s.events);
+    let mut s = alt_sim(cfg, &thr, &alt);
+    s.drops([0.3, 0.0, 0.0], 80);
+    assert_eq!(alt_events(&s, "open").len(), 2, "{:?}", s.events);
+    assert_eq!(alt_events(&s, "close").len(), 1, "{:?}", s.events);
+}
+
+#[test]
+fn the_alternative_room_level_defaults_to_the_live_one() {
+    let mut s = alt_sim("[window.shadow]
+enabled = true", &[("house", 3.0)], &[]);
+    s.drops([0.4, 0.0, 0.05], 8);
+    assert_eq!(s.open(), vec!["wohnzimmer"]);
+    assert_eq!(alt_events(&s, "open"), vec!["wohnzimmer"]);
+}
+
+#[test]
+fn the_alternative_v3_detector_leaves_every_live_event_and_open_room_identical() {
+    let live: &[(&str, f64)] = &[("house", 3.0), ("wohnzimmer", 3.0), ("kueche", 50.0)];
+    let alt: &[(&str, f64)] = &[("house", 1.0), ("wohnzimmer", 50.0), ("kueche", 1.0)];
+    let run = |extra: &str| {
+        let mut s = alt_sim(extra, live, alt);
+        let mut trace = Vec::new();
+        for pattern in [[0.3, 0.0, 0.2], [0.0, 0.0, 0.0], [0.0, 0.2, 0.3]] {
+            s.drops(pattern, 10);
+            for _ in 0..70 {
+                s.minute(&[20.0, 20.0, 20.0]);
+                let mut view = s.w.view("wohnzimmer", s.t);
+                view.as_object_mut().unwrap().remove("shadow_v3");
+                trace.push((s.open(), view));
+            }
+        }
+        let events: Vec<_> = s.events.iter().filter(|e| e.kind != "window_shadow" || e.detail["detector"] != "v3_alt").map(|e| (e.kind, e.room.clone(), e.detail.clone())).collect();
+        (events, trace, alt_events(&s, "open").len())
+    };
+    let (off_events, off_trace, off_alt) = run("");
+    let (on_events, on_trace, on_alt) = run("[window.shadow]\nenabled = true\nroom_z = 1.5");
+    assert!(off_events.iter().any(|e| e.0 == "window_open"));
+    assert_eq!(off_alt, 0);
+    assert!(on_alt > 0);
+    assert_eq!(off_events, on_events);
+    assert_eq!(off_trace, on_trace);
 }

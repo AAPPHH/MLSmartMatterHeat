@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::window::{TraceRow, WinEvent, Windows, LOCAL_TEMPERATURE, OCCUPIED_SETPOINT, PI_HEATING_DEMAND};
+use crate::window::{RoomCtx, TraceRow, WinEvent, Windows, LOCAL_TEMPERATURE, OCCUPIED_SETPOINT, PI_HEATING_DEMAND};
 use crate::window_fusion::PhysFit;
 use crate::window_model::Bundle;
 use std::collections::BTreeMap;
@@ -65,6 +65,8 @@ struct Dump {
     air_temp: Series,
     trv_temp: Series,
     bundle: Bundle,
+    away: Vec<(i64, i64)>,
+    fresh: Option<Vec<(i64, i64)>>,
 }
 
 fn num(s: &str) -> f64 {
@@ -105,8 +107,11 @@ impl Dump {
         feeds.sort_by_key(|f| f.0);
         let weather = table(dir, "weather.csv").iter().map(|r| (r[0].parse().unwrap(), [num(&r[3]), num(&r[4]), num(&r[5])])).collect();
         let answers = table(dir, "labels.csv").iter().filter(|r| r[2] == "window" && (r[5] == "yes" || r[5] == "no")).map(|r| (r[0].parse().unwrap(), r[1].clone(), r[5] == "yes")).collect();
-        let bundle = Bundle::load(dir).unwrap();
-        Self { config, feeds, weather, answers, air_temp, trv_temp, bundle }
+        let mut bundle = Bundle::load(&std::env::var("HEATD_AIRWIN_BUNDLE").map_or(dir.to_path_buf(), PathBuf::from)).unwrap();
+        tune_bundle(&mut bundle);
+        let spans = |key: &str| std::env::var(key).ok().map(|p| csv_lines(&std::fs::read_to_string(p).expect("span csv")).iter().skip(1).map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap())).collect::<Vec<(i64, i64)>>());
+        let (away, fresh) = (spans("HEATD_AIRWIN_AWAY").unwrap_or_default(), spans("HEATD_AIRWIN_FRESH"));
+        Self { config, feeds, weather, answers, air_temp, trv_temp, bundle, away, fresh }
     }
 
     fn weather_at(&self, ms: i64, max_age_ms: i64) -> [f64; 3] {
@@ -141,7 +146,15 @@ fn replay(dump: &Dump, config: &Config, from_ms: i64, to_ms: i64, with_trace: bo
     let mut episodes: Vec<Episode> = Vec::new();
     let mut trace = Vec::new();
     let age_ms = (dump.bundle.weather_max_age_min * MIN as f64) as i64;
+    let mut ctx_now = (false, false);
     while now <= to_ms {
+        let inside = |spans: &[(i64, i64)]| spans.iter().any(|a| a.0 <= now && now < a.1);
+        let away = inside(&dump.away);
+        let ctx = (away, away && dump.fresh.as_deref().is_none_or(inside));
+        if ctx != ctx_now {
+            ctx_now = ctx;
+            w.set_context(config.rooms.iter().map(|r| (r.name.clone(), RoomCtx { hold: false, away: ctx.0, away_fresh: ctx.1 })));
+        }
         while next < dump.feeds.len() && dump.feeds[next].0 <= now {
             let (ts, feed) = &dump.feeds[next];
             match feed {
@@ -172,6 +185,9 @@ fn replay(dump: &Dump, config: &Config, from_ms: i64, to_ms: i64, with_trace: bo
 }
 
 fn record(episodes: &mut Vec<Episode>, event: WinEvent, now: i64, shadow: bool) {
+    if event.detail["detector"] == "v3_alt" {
+        return;
+    }
     let room = event.room.clone();
     let kind = match (event.kind, event.detail["state"].as_str()) {
         ("window_shadow", Some("open")) => "window_open",
@@ -243,8 +259,37 @@ fn confirmed() -> Vec<(String, i64, i64)> {
     ]
 }
 
+fn env_utc(name: &str, default: i64) -> i64 {
+    std::env::var(name).map_or(default, |t| utc(&t))
+}
+
+fn write_episodes(path: &str, episodes: &[Episode], from: i64) {
+    let mut out = String::from("room,from_ms,to_ms,source\n");
+    for e in episodes.iter().filter(|e| e.from >= from) {
+        out += &format!("{},{},{},{}\n", e.room, e.from, e.to.map_or(String::new(), |t| t.to_string()), e.source);
+    }
+    std::fs::write(path, out).unwrap();
+}
+
 fn dump_dir() -> PathBuf {
     PathBuf::from(std::env::var("HEATD_AIRWIN_DUMP").expect("HEATD_AIRWIN_DUMP"))
+}
+
+fn tune_bundle(bundle: &mut Bundle) {
+    for pair in std::env::var("HEATD_AIRWIN_SET").unwrap_or_default().split(',').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').expect("key=value");
+        let v = value.parse::<f64>().expect("number");
+        match key {
+            "th_house" => { bundle.thresholds.insert("house".into(), v); }
+            "th_room_scale" => { for (k, t) in bundle.thresholds.iter_mut() { if k != "house" { *t *= v; } } }
+            "house_clip" => bundle.house_clip = v,
+            "veto_pad_min" => bundle.veto_pad_min = v as i64,
+            k if k.starts_with("thmin_") => { if let Some(t) = bundle.thresholds.get_mut(&k[6..]) { *t = t.max(v); } }
+            k if k.starts_with("ths_") => { if let Some(t) = bundle.thresholds.get_mut(&k[4..]) { *t *= v; } }
+            k if k.starts_with("th_") => { bundle.thresholds.insert(k[3..].into(), v); }
+            _ => {}
+        }
+    }
 }
 
 fn config_for(dump: &Dump, legacy: bool) -> Config {
@@ -311,6 +356,12 @@ fn config_for(dump: &Dump, legacy: bool) -> Config {
             "outlier_share" => f.physics.outlier_share = v,
             "outlier_scale" => f.physics.outlier_scale = v,
             "pulse_air" => f.physics.pulse_air_llr = v,
+            "hold_min" => config.window.hold_min = v,
+            "rearm_min" => config.window.rearm_min = v,
+            "room_z" => config.window.room_z = v,
+            "setpoint_guard_min" => config.window.setpoint_guard_min = v,
+            "house_clip" | "veto_pad_min" => {}
+            k if k.starts_with("th_") || k.starts_with("ths_") || k.starts_with("thmin_") => {}
             other => panic!("unknown override {other}"),
         }
     }
@@ -329,7 +380,7 @@ fn write_trace(path: &str, trace: &[TraceRow]) {
 #[ignore]
 fn replay_fusion() {
     let dir = dump_dir();
-    let (from, to) = (utc("2026-11-09T20:00"), utc("2026-11-23T08:59"));
+    let (from, to) = (env_utc("HEATD_AIRWIN_FROM", utc("2026-11-09T20:00")), env_utc("HEATD_AIRWIN_TO", utc("2026-11-23T08:59")));
     let dump = Dump::load(&dir, from - 2 * DAY);
     let legacy = std::env::var("HEATD_AIRWIN_LEGACY").is_ok();
     let config = config_for(&dump, legacy);
@@ -337,6 +388,11 @@ fn replay_fusion() {
     let out = replay(&dump, &config, from, to, want_trace.is_some());
     if let Some(path) = &want_trace {
         write_trace(path, &out.trace);
+    }
+    let bench = std::env::var("HEATD_AIRWIN_EPISODES").ok();
+    if let Some(path) = &bench {
+        write_episodes(path, &out.episodes, from);
+        return;
     }
     let conf = confirmed();
     let held: Vec<i64> = std::env::var("HEATD_AIRWIN_HELD").unwrap_or_default().split(',').filter(|d| !d.is_empty()).map(|d| utc(&format!("2026-11-{d}T00:00"))).collect();
@@ -571,4 +627,15 @@ fn replay_compare() {
     let d_ok = wb.iter().all(|room| tf(pb, room).0 >= tf(&runs[0], room).0 && tf(pb, room).1 <= tf(&runs[0], room).1);
     println!("(a) {} (b) {} (c) {} (d) {} (e literal) {} (e verified) {} loeo {}", pass(a_ok), pass(b_ok), pass(c_ok), pass(d_ok), pass(extra_ok_confirmed), pass(extra_ok_verified), pass(fold_pass));
     assert!(a_ok && b_ok && c_ok && d_ok && extra_ok_confirmed && fold_pass, "pre-fixed criteria (a)-(e) not all met, see the criteria lines above");
+}
+
+#[test]
+fn the_alternative_v3_shadow_events_never_count_as_replay_episodes() {
+    let event = |kind, detector: &str, state: &str| WinEvent { kind, room: "wohnzimmer".into(), detail: serde_json::json!({"detector": detector, "state": state, "source": "v3", "reason": "r"}) };
+    let mut episodes = Vec::new();
+    record(&mut episodes, event("window_shadow", "v3_alt", "open"), 10, false);
+    assert!(episodes.is_empty());
+    record(&mut episodes, event("window_shadow", "fusion", "open"), 20, true);
+    record(&mut episodes, event("window_shadow", "v3_alt", "close"), 30, true);
+    assert!(episodes.len() == 1 && episodes[0].to.is_none());
 }

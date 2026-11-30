@@ -137,6 +137,20 @@ pub fn restore_holds(state: &AppState, now_ms: i64) -> Result<usize> {
     Ok(restored)
 }
 
+fn phone_events(root: &Path, from_ms: i64, now_ms: i64) -> Result<Vec<(i64, bool)>> {
+    let mut out = Vec::new();
+    for r in records(root, Table::Events, from_ms, now_ms, &["kind", "detail"], &[], &[])? {
+        let [Some(k), Some(detail)] = &r.text[..] else { continue };
+        if k != kind::PHONE_PRESENCE {
+            continue;
+        }
+        if let Some(present) = serde_json::from_str::<Value>(detail).ok().and_then(|d| d["present"].as_bool()) {
+            out.push((r.ts, present));
+        }
+    }
+    Ok(out)
+}
+
 pub fn restore(state: &AppState, now_ms: i64) -> Result<String> {
     let cfg = &state.config;
     if !cfg.presence.restore {
@@ -152,6 +166,18 @@ pub fn restore(state: &AppState, now_ms: i64) -> Result<String> {
             let _ = tracker.observe(&h.device, h.ts, h.away, h.motion, h.power);
         }
         drop(tracker.poll(now_ms, cfg.away_guard_minutes, None));
+        let mut shadow = state.presfilter.lock().unwrap();
+        if shadow.enabled() {
+            let watch_rows: Vec<_> = history.iter().filter(|r| !state.watchmatch.is_anchor(&r.device)).cloned().collect();
+            shadow.warm(&watch_rows, now_ms);
+            let from = now_ms - (cfg.presence.tracker_lookback_h * 3_600_000.0) as i64;
+            let sightings = phone_events(root, from, now_ms).unwrap_or_else(|e| {
+                eprintln!("presfilter restore: {e:#}");
+                Vec::new()
+            });
+            shadow.phone_events(&sightings, now_ms);
+        }
+        drop(shadow);
         if let Some(since) = tracker.confirmed_since() {
             state.boost.seed_away(since);
         }

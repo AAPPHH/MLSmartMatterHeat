@@ -320,11 +320,19 @@ pub struct PresenceSection {
     pub tracker_lookback_h: f64,
     pub heartbeat_silence_minutes: f64,
     pub phone: Option<PhoneSection>,
+    pub filter: FilterSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FilterSection {
+    pub enabled: bool,
+    pub model_path: String,
 }
 
 impl Default for PresenceSection {
     fn default() -> Self {
-        Self { restore: true, tracker_lookback_h: 72.0, heartbeat_silence_minutes: 75.0, phone: None }
+        Self { restore: true, tracker_lookback_h: 72.0, heartbeat_silence_minutes: 75.0, phone: None, filter: FilterSection::default() }
     }
 }
 
@@ -361,6 +369,14 @@ pub struct WindowSection {
     pub prompt_global_gap_min: f64,
     pub prompt_max_per_day: usize,
     pub fusion: WindowFusion,
+    pub shadow: WindowShadow,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct WindowShadow {
+    pub enabled: bool,
+    pub room_z: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -495,6 +511,7 @@ impl Default for WindowSection {
             prompt_global_gap_min: 30.0,
             prompt_max_per_day: 6,
             fusion: WindowFusion::default(),
+            shadow: WindowShadow::default(),
         }
     }
 }
