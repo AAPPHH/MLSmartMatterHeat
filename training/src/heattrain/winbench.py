@@ -522,6 +522,8 @@ class Replays:
             room, src = d.get("room"), d.get("source", "")
             if ms < self.lo or ms > self.hi or src == "manual":
                 continue
+            if kind == "window_shadow" and d.get("detector", "fusion") != v.get("detector", "fusion"):
+                continue
             if kind == "startup":
                 for e in open_.values():
                     e["to"] = ms

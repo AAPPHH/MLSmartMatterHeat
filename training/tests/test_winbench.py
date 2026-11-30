@@ -84,3 +84,18 @@ def test_live_closes_unclosed_open_on_reopen_and_startup():
     r.lo, r.hi = 0, 100 * MIN
     got = r.live(FakeLake(rows), {"kind": "live"}).rows
     assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in got] == [("bad", 10, 20), ("bad", 20, 30), ("kueche", 40, 50)]
+
+
+def test_live_shadow_keeps_only_the_events_of_its_own_detector():
+    rows = [
+        (10 * MIN, "window_shadow", json.dumps({"room": "bad", "state": "open", "detector": "v3_alt"})),
+        (12 * MIN, "window_shadow", json.dumps({"room": "kueche", "state": "open"})),
+        (20 * MIN, "window_shadow", json.dumps({"room": "bad", "state": "close", "detector": "v3_alt"})),
+        (30 * MIN, "window_shadow", json.dumps({"room": "kueche", "state": "close"})),
+    ]
+    r = object.__new__(Replays)
+    r.lo, r.hi = 0, 100 * MIN
+    alt = r.live(FakeLake(rows), {"kind": "live_shadow", "detector": "v3_alt"}).rows
+    fusion = r.live(FakeLake(rows), {"kind": "live_shadow"}).rows
+    assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in alt] == [("bad", 10, 20)]
+    assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in fusion] == [("kueche", 12, 30)]
