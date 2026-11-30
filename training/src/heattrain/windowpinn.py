@@ -254,6 +254,9 @@ class Pinn:
         z[~pre] = zz[~pre]
         self.model = model
         self.params = {k: nn.functional.softplus(getattr(model, k)).detach().tolist() for k in ("a", "g", "s", "u", "f")}
+        with torch.no_grad():
+            off = (model.flur_temp(self.d[5], self.d[6]) - self.d[5]).numpy()
+        self.params["flur_offset"] = {"train_std": float(off[pre].std()), "train_p01": float(np.quantile(off[pre], 0.01)), "train_p99": float(np.quantile(off[pre], 0.99)), "series": off[~pre].tolist()}
         return z
 
 
@@ -341,7 +344,12 @@ def run_winpinn(path):
         absent |= (grid.t >= a) & (grid.t < b)
     for v in p["variants"]:
         key = out / f"{v.get('z', v['name'])}.npy"
-        z = np.load(key) if key.exists() else Pinn(cfg, grid, truth, v, scorer).crossfit()
+        if key.exists():
+            z = np.load(key)
+        else:
+            pinn = Pinn(cfg, grid, truth, v, scorer)
+            z = pinn.crossfit()
+            (out / f"{v['name']}.params.json").write_text(json.dumps(pinn.params))
         np.save(key, z)
         det = Detector(cfg, grid, away)
         theta = det.thresholds(z, scored, v.get("alpha", p["alpha"]))
