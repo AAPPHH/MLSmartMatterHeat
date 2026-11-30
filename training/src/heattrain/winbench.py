@@ -623,7 +623,7 @@ def run_winbench(path):
     scorer = Scorer(cfg, truth, dump.valves(), lo, hi)
     results, eps, fid = {}, {}, {}
     for v in cfg["variants"]:
-        eps[v["name"]] = replays.live(lake, v) if v["kind"].startswith("live") else Episodes.from_csv(replays.runs / f"{v['name']}.csv", hi)
+        eps[v["name"]] = replays.live(lake, v) if v["kind"].startswith("live") else Episodes.from_csv(Path(v["path"]) if v["kind"] == "episodes" else replays.runs / f"{v['name']}.csv", hi)
         results[v["name"]] = scorer.run(eps[v["name"]], since_ms(cfg, v))
     for v in cfg["variants"]:
         if v.get("fidelity"):
