@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import sys
 from datetime import datetime
@@ -16,6 +17,9 @@ ROOMS = ["wohnzimmer", "schlafzimmer", "bad", "kueche"]
 NODES = {5: "wohnzimmer", 6: "schlafzimmer", 7: "bad", 8: "kueche"}
 FLUR_NEIGHBOURS = [0, 2, 3]
 PAIRS = [(0, 2), (2, 3), (1, 0), (1, 2), (1, 3)]
+
+FITKEYS = ["windows", "fit_windows", "fresh_min", "mask_pad_min", "folds", "steps", "lr", "hidden", "q_scale", "flur_range", "lam_q", "lam_f", "supply", "seed", "trim"]
+REV = 2
 
 PINN = {
     "windows": [5, 10, 20],
@@ -53,7 +57,7 @@ PINN = {
 
 def ffill(ms, vals, m0, n):
     arr = np.full(n, np.nan)
-    arr[(ms // MIN - m0).clip(0, n - 1)] = vals
+    arr[(ms // MIN + 1 - m0).clip(0, n - 1)] = vals
     seen = np.where(np.isnan(arr), -1, np.arange(n))
     last = np.maximum.accumulate(seen)
     out = np.where(last >= 0, arr[np.maximum(last, 0)], np.nan)
@@ -110,8 +114,13 @@ class Grid:
         return np.column_stack(cols + [self.V / 100.0, self.roll_mean(self.V, 30) / 100.0])
 
     def flurfeat(self):
-        ref = self.T[:, FLUR_NEIGHBOURS].mean(1)
-        return ref, np.column_stack([self.T - ref[:, None], self.T - self.lag(self.T, 10), self.T - self.lag(self.T, 30), (self.To - ref) / 5.0])
+        ref = np.stack([self.T[:, [j for j in FLUR_NEIGHBOURS if j != i]].mean(1) for i in range(4)], 1)
+        xf = np.zeros((self.n, 4, 10))
+        for i in range(4):
+            others = [j for j in range(4) if j != i]
+            cols = [self.T[:, others] - ref[:, [i]], (self.T - self.lag(self.T, 10))[:, others], (self.T - self.lag(self.T, 30))[:, others], ((self.To - ref[:, i]) / 5.0)[:, None]]
+            xf[:, i] = np.column_stack(cols)
+        return ref, xf
 
 
 def mlp(i, h, o):
@@ -130,7 +139,7 @@ class Physics(nn.Module):
         self.g = nn.Parameter(torch.full((4,), inv_softplus(0.002)))
         self.s = nn.Parameter(torch.full((4,), inv_softplus(1e-5)))
         self.u = nn.Parameter(torch.full((len(PAIRS),), inv_softplus(0.002)))
-        self.f = nn.Parameter(torch.full((4,), inv_softplus(0.002)))
+        self.f = nn.Parameter(torch.full((2,), inv_softplus(0.002)))
         self.q = mlp(nq, cfg["hidden"], 4)
         self.d = mlp(nf, cfg["hidden"], 1)
         for p in self.q[-1].parameters():
@@ -143,7 +152,7 @@ class Physics(nn.Module):
 
     def flur_temp(self, ref, xf):
         if self.flur == "latent":
-            return ref + self.cfg["flur_range"] * torch.tanh(self.d(xf)[:, 0])
+            return ref + self.cfg["flur_range"] * torch.tanh(self.d(xf)[..., 0])
         return ref
 
     def couple(self, T):
@@ -161,7 +170,8 @@ class Physics(nn.Module):
         out = sp(self.a) * (To[:, None] - T) + sp(self.g) * V / 100.0 * (self.cfg["supply"] - T) + sp(self.s) * rad[:, None] + self.couple(T) + self.q(xq) * self.cfg["q_scale"]
         if self.flur != "none":
             tf = self.flur_temp(ref, xf)
-            out = out + sp(self.f) * self.mask * (tf[:, None] - T)
+            fv = sp(self.f)[[0, 1, 0, 0]]
+            out = out + fv * self.mask * (tf - T)
         return out
 
     def residual(self, d, W):
@@ -170,12 +180,20 @@ class Physics(nn.Module):
         c = torch.cat([torch.zeros(1, 4), torch.cumsum(self.flux(d), 0)])
         r = torch.full((n, 4), float("nan"))
         r[W:] = T[W:] - T[:-W] - (c[W:n] - c[: n - W])
-        return r, self.delta_penalty(d)
+        return r
 
-    def delta_penalty(self, d):
+    def delta_penalty(self, d, rows):
         if self.flur != "latent":
             return torch.zeros(())
-        return ((self.flur_temp(d[5], d[6]) - d[5]) ** 2).mean()
+        return ((self.flur_temp(d[5][rows], d[6][rows]) - d[5][rows]) ** 2).mean()
+
+
+def positive_mask(grid, truth, pad):
+    masked = np.zeros(grid.n, bool)
+    for pos in truth["positives"]:
+        a, b = (pos["from"] // MIN - grid.m0 - pad), (pos["to"] // MIN - grid.m0 + pad)
+        masked[max(a, 0): max(b, 0)] = True
+    return masked
 
 
 class Pinn:
@@ -185,11 +203,7 @@ class Pinn:
         ref, xf = grid.flurfeat()
         self.d = (torch.tensor(grid.T, dtype=torch.float32), torch.tensor(grid.V, dtype=torch.float32), torch.tensor(grid.To, dtype=torch.float32), torch.tensor(grid.rad, dtype=torch.float32), torch.tensor(grid.exog(), dtype=torch.float32), torch.tensor(ref, dtype=torch.float32), torch.tensor(xf, dtype=torch.float32))
         self.fresh = (grid.age <= self.p["fresh_min"]).all(1)
-        self.masked = np.zeros(grid.n, bool)
-        pad = self.p["mask_pad_min"]
-        for pos in truth["positives"]:
-            a, b = (pos["from"] // MIN - grid.m0 - pad), (pos["to"] // MIN - grid.m0 + pad)
-            self.masked[max(a, 0): max(b, 0)] = True
+        self.masked = positive_mask(grid, truth, self.p["mask_pad_min"])
 
     def window_ok(self, W, masked=True):
         bad = ~self.fresh | (self.masked if masked else False)
@@ -201,19 +215,20 @@ class Pinn:
     def fit(self, train):
         p = self.p
         torch.manual_seed(p["seed"])
-        model = Physics(p, self.d[4].shape[1], self.d[6].shape[1], self.variant["flur"])
+        model = Physics(p, self.d[4].shape[1], self.d[6].shape[2], self.variant["flur"])
         opt = torch.optim.Adam(model.parameters(), lr=p["lr"])
         oks = {W: torch.tensor(self.window_ok(W) & train) for W in p["fit_windows"]}
+        rows = torch.tensor(train)
         for step in range(p["steps"]):
             opt.zero_grad()
             loss = torch.zeros(())
             for W in p["fit_windows"]:
-                r, pen = model.residual(self.d, W)
+                r = model.residual(self.d, W)
                 s = 0.05 * np.sqrt(W) + 0.05
                 x = (r[oks[W]] / s)
                 loss = loss + nn.functional.huber_loss(x, torch.zeros_like(x))
-            q = model.q(self.d[4])
-            loss = loss + p["lam_q"] * ((q * p["q_scale"] / 0.003) ** 2).mean() + p["lam_f"] * pen
+            q = model.q(self.d[4][rows])
+            loss = loss + p["lam_q"] * ((q * p["q_scale"] / 0.003) ** 2).mean() + p["lam_f"] * model.delta_penalty(self.d, rows)
             loss.backward()
             opt.step()
         return model
@@ -226,7 +241,7 @@ class Pinn:
         with torch.no_grad():
             best = np.full((self.grid.n, 4), -np.inf)
             for W in self.p["windows"]:
-                r = model.residual(self.d, W)[0].numpy()
+                r = model.residual(self.d, W).numpy()
                 ok = self.window_ok(W, False)
                 sel = self.window_ok(W) & train
                 sig = np.array([self.trimmed(r[sel, i]) for i in range(4)])
@@ -256,7 +271,7 @@ class Pinn:
         self.params = {k: nn.functional.softplus(getattr(model, k)).detach().tolist() for k in ("a", "g", "s", "u", "f")}
         with torch.no_grad():
             off = (model.flur_temp(self.d[5], self.d[6]) - self.d[5]).numpy()
-        self.params["flur_offset"] = {"train_std": float(off[pre].std()), "train_p01": float(np.quantile(off[pre], 0.01)), "train_p99": float(np.quantile(off[pre], 0.99)), "series": off[~pre].tolist()}
+        self.params["flur_offset"] = {"train_std": off[pre].std(0).tolist(), "train_p01": np.quantile(off[pre], 0.01, axis=0).tolist(), "train_p99": np.quantile(off[pre], 0.99, axis=0).tolist(), "series": off[~pre].tolist()}
         return z
 
 
@@ -339,28 +354,34 @@ def run_winpinn(path):
     out = work / "pinn"
     out.mkdir(exist_ok=True)
     scored = (grid.t >= lo) & (grid.t < scorer.holdout_from)
+    calib = scored & ~positive_mask(grid, truth, p["mask_pad_min"])
     absent = np.zeros(grid.n, bool)
     for a, b in truth["absences"]["negative"]:
         absent |= (grid.t >= a) & (grid.t < b)
+    flurs = {v["name"]: v["flur"] for v in p["variants"] if "z" not in v}
+    digest = lambda name: hashlib.sha1(json.dumps([REV, {k: p[k] for k in FITKEYS}, flurs[name], lo, int(scorer.holdout_from), int(hi)], sort_keys=True).encode()).hexdigest()[:10]
+    zfile = lambda name: out / f"{name}.{digest(name)}.npy"
     for v in p["variants"]:
-        key = out / f"{v.get('z', v['name'])}.npy"
+        zname = v.get("z", v["name"])
+        key = zfile(zname)
         if key.exists():
             z = np.load(key)
         else:
+            assert "z" not in v, f"z cache missing for {zname}"
             pinn = Pinn(cfg, grid, truth, v, scorer)
             z = pinn.crossfit()
             (out / f"{v['name']}.params.json").write_text(json.dumps(pinn.params))
-        np.save(key, z)
+            np.save(key, z)
         det = Detector(cfg, grid, away)
-        theta = det.thresholds(z, scored, v.get("alpha", p["alpha"]))
+        theta = det.thresholds(z, calib, v.get("alpha", p["alpha"]))
         write_episodes(det.run(z, theta, lo, hi), work / "runs" / f"{v['name']}.csv", "pinn")
         write_episodes(Detector(cfg, grid, []).run(z, theta, lo, hi), work / "runs" / f"{v['name']}_nogate.csv", "pinn")
         print(v["name"], "theta", np.round(theta, 2).tolist(), "normal-minute exceed", [round(float(np.nanmean(z[scored & ~absent, i] > theta[i])), 4) for i in range(4)])
     for vt in p["veto"]:
-        z = np.load(out / f"{vt['z']}.npy")
+        z = np.load(zfile(vt["z"]))
         base = read_episodes(work / "runs" / f"{vt['base']}.csv")
-        theta = Detector(cfg, grid, []).thresholds(z, scored, vt["alpha"])
-        write_episodes(veto(base, z, grid, theta, vt.get("pre_min", 10), vt.get("post_min", 5)), work / "runs" / f"{vt['name']}.csv", "pinn_veto")
+        theta = Detector(cfg, grid, []).thresholds(z, calib, vt["alpha"])
+        write_episodes(veto(base, z, grid, theta, vt.get("pre_min", 10), vt.get("post_min", 0)), work / "runs" / f"{vt['name']}.csv", "pinn_veto")
 
 
 if __name__ == "__main__":

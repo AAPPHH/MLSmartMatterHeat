@@ -99,3 +99,11 @@ def test_live_shadow_keeps_only_the_events_of_its_own_detector():
     fusion = r.live(FakeLake(rows), {"kind": "live_shadow"}).rows
     assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in alt] == [("bad", 10, 20)]
     assert [(e["room"], e["from"] // MIN, e["to"] // MIN) for e in fusion] == [("kueche", 12, 30)]
+
+
+def test_episodes_csv_is_read_with_open_end(tmp_path):
+    path = tmp_path / "e.csv"
+    path.write_text("room,from_ms,to_ms,source\nbad,1000,5000,x\nkueche,2000,,x\n")
+    eps = Episodes.from_csv(path, 9000)
+    assert eps.open_at("bad", 1000) and not eps.open_at("bad", 5000)
+    assert eps.open_at("kueche", 8000)
