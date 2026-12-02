@@ -1239,6 +1239,9 @@ fn manual_change(state: &AppState, report: &AttributeReport, poll: bool, now_ms:
 
 pub fn on_report(state: &AppState, report: &AttributeReport, poll: bool, now_ms: i64) {
     state.windows.lock().unwrap().touch(&state.config, report.node, now_ms);
+    if [crate::window::LOCAL_TEMPERATURE, crate::window::PI_HEATING_DEMAND, crate::window::OCCUPIED_SETPOINT].contains(&report.attribute.as_str()) {
+        crate::node_health::observe_frozen(state, report.node, &report.attribute, report.value, now_ms * 1000);
+    }
     if report.attribute == crate::window::PI_HEATING_DEMAND {
         crate::node_health::observe_valve(state, report.node, report.value, now_ms * 1000);
         if !crate::window::valve_valid(report.value) {

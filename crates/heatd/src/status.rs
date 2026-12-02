@@ -293,7 +293,7 @@ impl Status {
                 node
             })
             .collect();
-        let degraded = inner.nodes.values().any(|n| matches!(n.state, SubState::Lost | SubState::Resubscribing) || n.health.state != crate::node_health::Health::Ok || n.health.adapt.since_us.is_some());
+        let degraded = inner.nodes.values().any(|n| matches!(n.state, SubState::Lost | SubState::Resubscribing) || n.health.state != crate::node_health::Health::Ok || n.health.adapt.since_us.is_some() || n.health.frozen.since_us.is_some());
         json!({
             "status": if degraded { "degraded" } else { "ok" },
             "uptime_s": age(Some(inner.started_us)),

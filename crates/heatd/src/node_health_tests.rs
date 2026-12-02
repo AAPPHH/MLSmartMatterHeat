@@ -700,3 +700,93 @@ fn a_demand_above_100_never_reaches_the_window_model_state() {
     report(22.0, "local_temperature", ms + 16 * min);
     assert!(r.state.windows.lock().unwrap().overshoot_due(supply, 5, 19.0, ms + 16 * min, stale).is_none());
 }
+
+impl Rig {
+    fn feed(&self, node: u64, temperature: f64, demand: f64, setpoint: f64, at_us: i64) {
+        self.report(node, at_us);
+        for (attribute, value) in [("local_temperature", temperature), ("pi_heating_demand", demand), ("occupied_heating_setpoint", setpoint)] {
+            crate::rules::on_report(&self.state, &AttributeReport { node, endpoint: 1, attribute: attribute.into(), value }, true, at_us / 1000);
+        }
+    }
+
+    async fn hold(&self, temperature: f64, demand: f64, setpoint: f64, from_min: i64, to_min: i64) {
+        for k in from_min * 2..=to_min * 2 {
+            let at = self.t0 + k * MIN / 2;
+            self.feed(5, temperature, demand, setpoint, at);
+            step(&self.state, at).await;
+        }
+    }
+
+    fn frozen_events(&self) -> Vec<Value> {
+        self.events().into_iter().filter(|e| e["aspect"] == "frozen").collect()
+    }
+
+    fn frozen_alerts(&self) -> Vec<Value> {
+        alerts(&self.state).into_iter().filter(|a| a["id"].as_str().unwrap().starts_with("thermostat_frozen")).collect()
+    }
+}
+
+#[tokio::test]
+async fn heating_requested_while_temperature_and_valve_stay_unchanged_fires_after_the_window_nudges_once_and_alerts() {
+    let r = rig();
+    r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
+    r.hold(20.0, 1.0, 22.0, 0, 59).await;
+    assert!(r.frozen_events().is_empty() && r.frozen_alerts().is_empty() && r.mock.setpoint_writes().is_empty());
+    r.hold(20.0, 1.0, 22.0, 60, 90).await;
+    let events = r.frozen_events();
+    assert_eq!(events[0]["state"], "frozen");
+    assert!(events[0]["unchanged_s"].as_i64().unwrap() >= 3600);
+    assert_eq!(r.mock.setpoint_writes(), vec![(5, 21.5), (5, 22.0)]);
+    let nudges: Vec<&Value> = events.iter().filter(|e| e["action"] == "frozen_nudge").collect();
+    assert!(nudges.len() == 2 && nudges.iter().all(|e| e["budget"] == "exempt_maintenance") && nudges[0]["stage"] == "lower" && nudges[1]["stage"] == "restore");
+    let found = r.frozen_alerts();
+    assert_eq!(found.len(), 1);
+    let text = found[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("a (Node 5): Das Thermostat hängt") && text.contains("Batterie kurz raus"), "{text}");
+    let view = r.state.status.node_health_view(5, r.t0 + 90 * MIN).unwrap();
+    assert_eq!((view["frozen"]["state"].clone(), view["frozen"]["episodes_total"].clone()), ("frozen".into(), 1.into()));
+}
+
+#[tokio::test]
+async fn frost_window_setpoints_satisfied_rooms_and_unadapted_valves_never_count_as_frozen() {
+    let r = rig();
+    r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
+    for (temperature, demand, setpoint) in [(20.0, 1.0, 7.5), (20.0, 1.0, 20.0), (20.0, 0.0, 20.4), (20.0, 134.0, 22.0), (20.0, 30.0, 22.0)] {
+        r.hold(temperature, demand, setpoint, 0, 120).await;
+        r.feed(5, 21.0, 40.0, 19.0, r.t0 + 121 * MIN);
+        assert!(r.frozen_events().is_empty() && r.frozen_alerts().is_empty(), "{temperature} {demand} {setpoint}");
+    }
+}
+
+#[tokio::test]
+async fn a_frozen_episode_ends_when_the_valve_moves_or_the_temperature_changes_and_the_setpoint_is_restored() {
+    let r = rig();
+    r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
+    r.hold(20.0, 1.0, 22.0, 0, 65).await;
+    assert_eq!(r.frozen_alerts().len(), 1);
+    r.feed(5, 20.0, 45.0, 21.5, r.t0 + 66 * MIN);
+    assert!(r.frozen_alerts().is_empty());
+    let events = r.frozen_events();
+    let ended = events.iter().find(|e| e["state"] == "recovered").unwrap();
+    assert!(ended["recovered_after_nudge"] == true && ended["nudged"] == true);
+    r.hold(20.0, 45.0, 22.0, 67, 70).await;
+    assert_eq!(r.mock.setpoint_writes(), vec![(5, 21.5), (5, 22.0)]);
+    let again = rig();
+    again.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
+    again.hold(20.0, 1.0, 22.0, 0, 65).await;
+    again.feed(5, 20.5, 1.0, 21.5, again.t0 + 66 * MIN);
+    assert!(again.frozen_alerts().is_empty());
+    assert_eq!(again.frozen_events().iter().filter(|e| e["state"] == "recovered").count(), 1);
+}
+
+#[tokio::test]
+async fn a_silent_node_or_disabled_detection_never_reports_a_frozen_thermostat() {
+    let r = rig_with("frozen = false\n");
+    r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
+    r.hold(20.0, 1.0, 22.0, 0, 90).await;
+    assert!(r.frozen_events().is_empty() && r.mock.setpoint_writes().is_empty());
+    let silent = rig();
+    silent.feed(5, 20.0, 1.0, 22.0, silent.t0);
+    step(&silent.state, silent.t0 + 90 * MIN).await;
+    assert!(silent.frozen_events().is_empty() && silent.frozen_alerts().is_empty());
+}

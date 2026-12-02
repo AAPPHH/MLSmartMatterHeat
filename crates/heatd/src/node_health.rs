@@ -36,11 +36,16 @@ pub struct NodeHealthSection {
     pub adapt_restore_delay_s: f64,
     pub adapt_nudge_c: f64,
     pub adapt_success_min: f64,
+    pub frozen: bool,
+    pub frozen_gap_c: f64,
+    pub frozen_demand_max: f64,
+    pub frozen_min: f64,
+    pub frozen_nudge: bool,
 }
 
 impl Default for NodeHealthSection {
     fn default() -> Self {
-        Self { enabled: true, tick_s: 30.0, silent_min: 10.0, unreachable_min: 30.0, min_gap_s: 60.0, backoff_start_s: 120.0, backoff_max_min: 10.0, reset_gap_min: 30.0, max_restarts: 1, restart_grace_s: 180.0, unreachable_backoff_max_min: 240.0, verify_min: 10.0, tolerance_c: 0.3, alert_retries: 3, max_restarts_per_day: 2, max_resubscribes_per_day: 24, adapt_nudge: true, adapt_nudge_delay_s: 120.0, adapt_restore_delay_s: 120.0, adapt_nudge_c: 0.5, adapt_success_min: 10.0 }
+        Self { enabled: true, tick_s: 30.0, silent_min: 10.0, unreachable_min: 30.0, min_gap_s: 60.0, backoff_start_s: 120.0, backoff_max_min: 10.0, reset_gap_min: 30.0, max_restarts: 1, restart_grace_s: 180.0, unreachable_backoff_max_min: 240.0, verify_min: 10.0, tolerance_c: 0.3, alert_retries: 3, max_restarts_per_day: 2, max_resubscribes_per_day: 24, adapt_nudge: true, adapt_nudge_delay_s: 120.0, adapt_restore_delay_s: 120.0, adapt_nudge_c: 0.5, adapt_success_min: 10.0, frozen: true, frozen_gap_c: 1.0, frozen_demand_max: 5.0, frozen_min: 60.0, frozen_nudge: true }
     }
 }
 
@@ -124,6 +129,77 @@ impl Adaptation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aspect {
+    Adaptation,
+    Frozen,
+}
+
+impl Aspect {
+    fn name(self) -> &'static str {
+        match self {
+            Aspect::Adaptation => "adaptation",
+            Aspect::Frozen => "frozen",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Frozen {
+    pub temperature: Option<f64>,
+    pub demand: Option<f64>,
+    pub setpoint: Option<f64>,
+    pub candidate_us: Option<i64>,
+    pub since_us: Option<i64>,
+    pub nudged: bool,
+    pub nudged_us: Option<i64>,
+    pub restore_due_us: Option<i64>,
+    pub nudges_total: u64,
+    pub episodes_total: u64,
+}
+
+impl Frozen {
+    fn requested(&self, cfg: &NodeHealthSection) -> bool {
+        let need = if self.since_us.is_some() { (cfg.frozen_gap_c - cfg.adapt_nudge_c).max(0.1) } else { cfg.frozen_gap_c };
+        let gap = self.setpoint.zip(self.temperature).map(|(s, t)| s - t);
+        gap.is_some_and(|g| g >= need) && self.demand.is_some_and(|d| d <= cfg.frozen_demand_max)
+    }
+
+    fn observe(&mut self, cfg: &NodeHealthSection, attribute: &str, value: f64, now_us: i64) -> Option<Value> {
+        let moving = attribute != crate::window::OCCUPIED_SETPOINT;
+        let value = (attribute != crate::window::PI_HEATING_DEMAND || crate::window::valve_valid(value)).then_some(value);
+        let slot = match attribute {
+            crate::window::LOCAL_TEMPERATURE => &mut self.temperature,
+            crate::window::PI_HEATING_DEMAND => &mut self.demand,
+            _ => &mut self.setpoint,
+        };
+        let changed = moving && slot.is_some() && *slot != value;
+        *slot = value;
+        let requested = self.requested(cfg);
+        if requested && !changed {
+            self.candidate_us.get_or_insert(now_us);
+            return None;
+        }
+        self.candidate_us = (requested && changed).then_some(now_us);
+        let since = self.since_us.take()?;
+        Some(json!({"aspect": "frozen", "state": "recovered", "episode_s": (now_us - since) / 1_000_000, "nudged": self.nudged, "demand": self.demand, "recovered_after_nudge": self.nudged_us.is_some_and(|t| now_us - t <= min_us(cfg.adapt_success_min))}))
+    }
+
+    fn start(&mut self, cfg: &NodeHealthSection, now_us: i64) -> Option<Value> {
+        let candidate = self.candidate_us?;
+        if self.since_us.is_some() || now_us - candidate < min_us(cfg.frozen_min) || !self.requested(cfg) {
+            return None;
+        }
+        (self.since_us, self.nudged, self.nudged_us) = (Some(now_us), false, None);
+        self.episodes_total += 1;
+        Some(json!({"aspect": "frozen", "state": "frozen", "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "unchanged_s": (now_us - candidate) / 1_000_000}))
+    }
+
+    fn view(&self, now_us: i64) -> Value {
+        json!({"state": if self.since_us.is_some() { "frozen" } else { "ok" }, "since_ts": self.since_us.map(|t| t / 1000), "since_age_s": age(now_us, self.since_us), "candidate_age_s": age(now_us, self.candidate_us), "nudged": self.since_us.is_some() && self.nudged, "nudges_total": self.nudges_total, "episodes_total": self.episodes_total})
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     pub state: Health,
@@ -141,6 +217,7 @@ pub struct Record {
     pub last_error: Option<String>,
     pub set: SetpointCheck,
     pub adapt: Adaptation,
+    pub frozen: Frozen,
 }
 
 fn age(now_us: i64, t: Option<i64>) -> Option<f64> {
@@ -169,6 +246,7 @@ impl Record {
             "last_error": self.last_error,
             "transitions": self.transitions,
             "adaptation": self.adapt.view(now_us),
+            "frozen": self.frozen.view(now_us),
             "setpoint": {
                 "mismatch": s.mismatch_since_us.is_some(),
                 "mismatch_age_s": age(now_us, s.mismatch_since_us),
@@ -419,6 +497,17 @@ pub fn observe_valve(state: &AppState, node: u64, value: f64, now_us: i64) {
     }
 }
 
+pub fn observe_frozen(state: &AppState, node: u64, attribute: &str, value: f64, now_us: i64) {
+    let cfg = &state.config.node_health;
+    if !cfg.frozen {
+        return;
+    }
+    if let Some(detail) = state.status.update_health(node, |r| r.frozen.observe(cfg, attribute, value, now_us)) {
+        eprintln!("node {node}: thermostat values moving again");
+        emit(state, node, detail);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Nudge {
     Lower,
@@ -434,7 +523,14 @@ impl Nudge {
     }
 }
 
-async fn nudge_write(state: &AppState, node: u64, stage: Nudge, now_us: i64) {
+fn nudge_fields(r: &mut Record, aspect: Aspect) -> (&mut bool, &mut Option<i64>, &mut Option<i64>, &mut u64) {
+    match aspect {
+        Aspect::Adaptation => (&mut r.adapt.nudged, &mut r.adapt.nudged_us, &mut r.adapt.restore_due_us, &mut r.adapt.nudges_total),
+        Aspect::Frozen => (&mut r.frozen.nudged, &mut r.frozen.nudged_us, &mut r.frozen.restore_due_us, &mut r.frozen.nudges_total),
+    }
+}
+
+async fn nudge_write(state: &AppState, node: u64, aspect: Aspect, stage: Nudge, now_us: i64) {
     let cfg = &state.config.node_health;
     let now_ms = now_us / 1000;
     let Some(target) = state.commanded.lock().unwrap().target(node) else { return };
@@ -447,16 +543,16 @@ async fn nudge_write(state: &AppState, node: u64, stage: Nudge, now_us: i64) {
         state.commanded.lock().unwrap().rollback_sent(node, prior);
     }
     state.status.update_health(node, |r| {
-        let a = &mut r.adapt;
+        let (nudged, nudged_us, restore_due_us, total) = nudge_fields(r, aspect);
         match (stage, error.is_some()) {
-            (Nudge::Lower, false) => (a.nudged, a.nudged_us, a.restore_due_us, a.nudges_total) = (true, Some(now_us), Some(now_us + s_us(cfg.adapt_restore_delay_s)), a.nudges_total + 1),
-            (Nudge::Lower, true) => a.nudged = true,
-            (Nudge::Restore, false) => a.restore_due_us = None,
-            (Nudge::Restore, true) => a.restore_due_us = Some(now_us + s_us(cfg.adapt_restore_delay_s))
+            (Nudge::Lower, false) => (*nudged, *nudged_us, *restore_due_us, *total) = (true, Some(now_us), Some(now_us + s_us(cfg.adapt_restore_delay_s)), *total + 1),
+            (Nudge::Lower, true) => *nudged = true,
+            (Nudge::Restore, false) => *restore_due_us = None,
+            (Nudge::Restore, true) => *restore_due_us = Some(now_us + s_us(cfg.adapt_restore_delay_s))
         }
     });
-    eprintln!("node {node}: adapt_nudge {} to {value}{}", stage.name(), error.as_ref().map(|e| format!(" failed: {e}")).unwrap_or_default());
-    emit(state, node, json!({"aspect": "adaptation", "action": "adapt_nudge", "stage": stage.name(), "target": target, "written": value, "error": error, "budget": "exempt_maintenance"}));
+    eprintln!("node {node}: {}_nudge {} to {value}{}", aspect.name(), stage.name(), error.as_ref().map(|e| format!(" failed: {e}")).unwrap_or_default());
+    emit(state, node, json!({"aspect": aspect.name(), "action": if aspect == Aspect::Frozen { "frozen_nudge" } else { "adapt_nudge" }, "stage": stage.name(), "target": target, "written": value, "error": error, "budget": "exempt_maintenance"}));
 }
 
 async fn adapt(state: &AppState, node: u64, health: Health, now_us: i64) {
@@ -473,7 +569,31 @@ async fn adapt(state: &AppState, node: u64, health: Health, now_us: i64) {
         }
     });
     if let Some(stage) = stage {
-        nudge_write(state, node, stage, now_us).await;
+        nudge_write(state, node, Aspect::Adaptation, stage, now_us).await;
+    }
+}
+
+async fn frozen(state: &AppState, node: u64, health: Health, now_us: i64) {
+    let cfg = &state.config.node_health;
+    if !cfg.frozen || health != Health::Ok || state.failsafe.stopping() {
+        return;
+    }
+    let (started, stage) = state.status.update_health(node, |r| {
+        let started = if r.adapt.since_us.is_some() { None } else { r.frozen.start(cfg, now_us) };
+        let f = &r.frozen;
+        let stage = match (f.restore_due_us, f.since_us) {
+            (Some(due), _) if now_us >= due => Some(Nudge::Restore),
+            (None, Some(_)) if cfg.frozen_nudge && !f.nudged => Some(Nudge::Lower),
+            _ => None,
+        };
+        (started, stage)
+    });
+    if let Some(detail) = started {
+        eprintln!("node {node}: thermostat frozen (heating requested, temperature and valve unchanged)");
+        emit(state, node, detail);
+    }
+    if let Some(stage) = stage {
+        nudge_write(state, node, Aspect::Frozen, stage, now_us).await;
     }
 }
 
@@ -486,6 +606,7 @@ async fn step_node(state: AppState, node: u64, now_us: i64) {
     recover(&state, node, next, now_us).await;
     verify(&state, node, next, now_us).await;
     adapt(&state, node, next, now_us).await;
+    frozen(&state, node, next, now_us).await;
 }
 
 pub async fn step(state: &AppState, now_us: i64) {
@@ -533,6 +654,13 @@ pub fn alerts(state: &AppState) -> Vec<Value> {
             out.push(json!({"id": format!("valve_not_adapted:{node}@{}", since / 1000), "title": "Heizung: Thermostat", "text": format!("{}: Das Thermostat zeigt „Ad“ und das Ventil steht ganz offen. Bitte + und − gleichzeitig 3 Sekunden drücken.", label(state, node))}));
         }
     }
+    let now_us = lake::now_us();
+    for (node, n) in state.status.nodes_snapshot() {
+        let f = &n.health.frozen;
+        if let Some((since, candidate)) = f.since_us.zip(f.candidate_us).filter(|_| f.nudged || !state.config.node_health.frozen_nudge) {
+            out.push(json!({"id": format!("thermostat_frozen:{node}@{}", since / 1000), "title": "Heizung: Thermostat", "text": format!("{}: Das Thermostat hängt (Messwert und Ventil bewegen sich seit {} nicht, obwohl geheizt werden soll). Bitte Batterie kurz raus und wieder rein.", label(state, node), crate::report::dur((now_us - candidate) as f64 / 1e6))}));
+        }
+    }
     out.sort_by_key(|a| a["id"].as_str().and_then(|id| id.rsplit_once('@')).and_then(|(_, since)| since.parse::<i64>().ok()).unwrap_or(i64::MAX));
     out
 }
@@ -569,6 +697,9 @@ fn line(v: &Value) -> String {
         Some("setpoint") => format!("Sollwert-Alarm {}", if v["alert"] == true { "an" } else { "aus" }),
         Some("adaptation") if v["action"].is_string() => format!("Adaptions-Anstoss ({}) auf {}", text("stage"), v["written"]),
         Some("adaptation") if v["state"] == "adapted" => format!("Ventil adaptiert nach {} s (Anstoss {})", v["episode_s"], if v["recovered_after_nudge"] == true { "wirksam" } else { "nicht wirksam" }),
+        Some("frozen") if v["action"].is_string() => format!("Aufwach-Anstoss ({}) auf {}", text("stage"), v["written"]),
+        Some("frozen") if v["state"] == "recovered" => format!("Thermostat wieder in Bewegung nach {} s (Anstoss {})", v["episode_s"], if v["recovered_after_nudge"] == true { "wirksam" } else { "nicht wirksam" }),
+        Some("frozen") => format!("Thermostat haengt (Messwert und Ventil seit {} s unveraendert, Heizen angefordert)", v["unchanged_s"]),
         Some("adaptation") => "Ventil nicht adaptiert (Anzeige Ad, Ventil ganz offen)".into(),
         _ => format!("{} -> {} (stumm seit {} s, Versuche {}, Stoerzeit {} s)", text("from"), text("to"), v["silent_s"], v["attempts"], v["episode_s"]),
     }

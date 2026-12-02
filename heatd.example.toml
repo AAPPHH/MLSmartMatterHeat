@@ -273,6 +273,11 @@ adapt_nudge_delay_s = 120.0
 adapt_restore_delay_s = 120.0
 adapt_nudge_c = 0.5
 adapt_success_min = 10.0
+frozen = true
+frozen_gap_c = 1.0
+frozen_demand_max = 5.0
+frozen_min = 60.0
+frozen_nudge = true
 
 [http]
 trusted_subnets = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"]
