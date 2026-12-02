@@ -790,3 +790,17 @@ async fn a_silent_node_or_disabled_detection_never_reports_a_frozen_thermostat()
     step(&silent.state, silent.t0 + 90 * MIN).await;
     assert!(silent.frozen_events().is_empty() && silent.frozen_alerts().is_empty());
 }
+
+#[tokio::test]
+async fn a_setpoint_dip_while_values_stay_frozen_keeps_one_episode_one_nudge_and_one_alert() {
+    let r = rig();
+    r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
+    r.hold(20.0, 1.0, 22.0, 0, 65).await;
+    r.hold(20.0, 1.0, 18.0, 66, 70).await;
+    r.hold(20.0, 1.0, 22.0, 71, 140).await;
+    let events = r.frozen_events();
+    assert_eq!(events.iter().filter(|e| e["state"] == "frozen").count(), 1);
+    assert!(events.iter().all(|e| e["state"] != "recovered"));
+    assert_eq!(events.iter().filter(|e| e["stage"] == "lower").count(), 1);
+    assert_eq!(r.frozen_alerts().len(), 1);
+}

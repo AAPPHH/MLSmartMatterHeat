@@ -180,7 +180,13 @@ impl Frozen {
             self.candidate_us.get_or_insert(now_us);
             return None;
         }
-        self.candidate_us = (requested && changed).then_some(now_us);
+        if !changed {
+            if self.since_us.is_none() {
+                self.candidate_us = None;
+            }
+            return None;
+        }
+        self.candidate_us = requested.then_some(now_us);
         let since = self.since_us.take()?;
         Some(json!({"aspect": "frozen", "state": "recovered", "episode_s": (now_us - since) / 1_000_000, "nudged": self.nudged, "demand": self.demand, "recovered_after_nudge": self.nudged_us.is_some_and(|t| now_us - t <= min_us(cfg.adapt_success_min))}))
     }
@@ -533,7 +539,12 @@ fn nudge_fields(r: &mut Record, aspect: Aspect) -> (&mut bool, &mut Option<i64>,
 async fn nudge_write(state: &AppState, node: u64, aspect: Aspect, stage: Nudge, now_us: i64) {
     let cfg = &state.config.node_health;
     let now_ms = now_us / 1000;
-    let Some(target) = state.commanded.lock().unwrap().target(node) else { return };
+    let Some(target) = state.commanded.lock().unwrap().target(node) else {
+        if aspect == Aspect::Frozen && stage == Nudge::Lower {
+            state.status.update_health(node, |r| r.frozen.nudged = true);
+        }
+        return;
+    };
     let low = crate::rules::clamp_setpoint(&state.latest.all(), node, target - cfg.adapt_nudge_c, state.failsafe.max_c()).min(target);
     let value = if stage == Nudge::Lower { low } else { target };
     let previous = if stage == Nudge::Lower { target } else { low };
@@ -575,15 +586,19 @@ async fn adapt(state: &AppState, node: u64, health: Health, now_us: i64) {
 
 async fn frozen(state: &AppState, node: u64, health: Health, now_us: i64) {
     let cfg = &state.config.node_health;
-    if !cfg.frozen || health != Health::Ok || state.failsafe.stopping() {
+    if !cfg.frozen || health > Health::Degraded || state.failsafe.stopping() {
         return;
     }
+    let ok = health == Health::Ok;
     let (started, stage) = state.status.update_health(node, |r| {
-        let started = if r.adapt.since_us.is_some() { None } else { r.frozen.start(cfg, now_us) };
+        if !ok && r.frozen.since_us.is_none() {
+            r.frozen.candidate_us = None;
+        }
+        let started = if !ok || r.adapt.since_us.is_some() { None } else { r.frozen.start(cfg, now_us) };
         let f = &r.frozen;
         let stage = match (f.restore_due_us, f.since_us) {
             (Some(due), _) if now_us >= due => Some(Nudge::Restore),
-            (None, Some(_)) if cfg.frozen_nudge && !f.nudged => Some(Nudge::Lower),
+            (None, Some(_)) if ok && cfg.frozen_nudge && !f.nudged => Some(Nudge::Lower),
             _ => None,
         };
         (started, stage)
