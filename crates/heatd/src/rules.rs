@@ -489,7 +489,7 @@ pub fn desired_planned(now: NaiveDateTime, config: &Config, presence: Option<&Pr
             let found = crate::plan::resolve(plans, &room.name, now);
             let (normal, normal_reason, normal_rule) = match held.contains(&room.name) {
                 _ if sleep_here => (base, "sleep", "presence"),
-                true if !(sleeping || night) => (config.occupied_for(room), "occupied", "presence"),
+                true if !(sleeping || night) => (config.occupied_setpoint.max(base), "occupied", "presence"),
                 _ => (base, base_reason, "schedule"),
             };
             let normal_k = if !(sleeping || night) && matches!(normal_reason, "home" | "occupied" | "schedule" | "default") { offset } else { 0.0 };
@@ -1109,8 +1109,7 @@ pub async fn control_step(state: &AppState, now: NaiveDateTime, now_ms: i64) -> 
     if let Some((room, _)) = step.pending.as_ref().filter(|_| fresh) {
         for want in wants.iter().filter(|w| &w.room == room && !matches!(w.reason, "window_open" | "night" | "sleep")) {
             let old = current(&state.commanded.lock().unwrap(), want.node);
-            let occupied = state.config.rooms.iter().find(|r| &r.name == room).map_or(state.config.occupied_setpoint, |r| state.config.occupied_for(r));
-            let target = clamp_setpoint(&readings, want.node, occupied, state.failsafe.max_c());
+            let target = clamp_setpoint(&readings, want.node, state.config.occupied_setpoint.max(want.base), state.failsafe.max_c());
             if old.is_some_and(|o| (o - target).abs() < state.config.setpoint_deadband) {
                 continue;
             }
@@ -1658,6 +1657,29 @@ nodes = [8]
         assert_eq!(go("wohnzimmer", 5), (22.0, "occupied"));
         assert_eq!(go("kueche", 8), (20.0, "occupied"));
         assert_eq!(config.occupied_ceiling(), 22.0);
+    }
+
+    #[test]
+    fn occupied_setpoint_never_undercuts_a_scheduled_setpoint() {
+        let config = Config::parse("default_setpoint = 18.0
+away_setpoint = 18.0
+occupied_setpoint = 20.0
+frost_setpoint = 7.0
+[[rooms]]
+name = 'wohnzimmer'
+nodes = [5]
+home_setpoint = 20.0
+[[rooms.schedules]]
+days = ['mon','tue','wed','thu','fri','sat','sun']
+from = '08:00'
+to = '20:00'
+setpoint = 23.0
+").unwrap();
+        let p = presence("wohnzimmer", 1.0);
+        let held = p.as_ref().and_then(|p| p.detected(&config)).into_iter().collect();
+        let got = desired(at(27, 15, 0), &config, p.as_ref(), &held, &HashSet::new(), &HashMap::new(), None).into_iter().find(|d| d.node == 5).map(|d| (d.setpoint, d.reason, d.base)).unwrap();
+        assert_eq!(got, (23.0, "occupied", 23.0));
+        assert_eq!(config.occupied_ceiling(), 23.0);
     }
 
     #[test]

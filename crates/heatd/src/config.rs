@@ -749,7 +749,7 @@ impl Config {
     }
 
     pub fn occupied_ceiling(&self) -> f64 {
-        self.rooms.iter().fold(self.occupied_setpoint.max(self.default_setpoint), |m, r| m.max(self.occupied_for(r)))
+        self.rooms.iter().fold(self.occupied_setpoint.max(self.default_setpoint), |m, r| r.schedules.iter().fold(m.max(self.occupied_for(r)), |m, s| m.max(s.setpoint)))
     }
 
     pub fn load(path: &Path) -> Result<Self> {
