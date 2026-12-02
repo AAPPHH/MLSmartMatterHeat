@@ -744,6 +744,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn occupied_for(&self, room: &Room) -> f64 {
+        self.occupied_setpoint.max(room.home_setpoint.unwrap_or(self.default_setpoint))
+    }
+
+    pub fn occupied_ceiling(&self) -> f64 {
+        self.rooms.iter().fold(self.occupied_setpoint.max(self.default_setpoint), |m, r| m.max(self.occupied_for(r)))
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());

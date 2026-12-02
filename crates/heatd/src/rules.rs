@@ -489,7 +489,7 @@ pub fn desired_planned(now: NaiveDateTime, config: &Config, presence: Option<&Pr
             let found = crate::plan::resolve(plans, &room.name, now);
             let (normal, normal_reason, normal_rule) = match held.contains(&room.name) {
                 _ if sleep_here => (base, "sleep", "presence"),
-                true if !(sleeping || night) => (config.occupied_setpoint, "occupied", "presence"),
+                true if !(sleeping || night) => (config.occupied_for(room), "occupied", "presence"),
                 _ => (base, base_reason, "schedule"),
             };
             let normal_k = if !(sleeping || night) && matches!(normal_reason, "home" | "occupied" | "schedule" | "default") { offset } else { 0.0 };
@@ -825,7 +825,7 @@ fn raise_verdict(state: &AppState, commands: &Commands, want: &Desired, old: Opt
     if want.reason == "no_supply" {
         return Verdict::Exempt("supply_cap");
     }
-    if last_write.is_some_and(|(_, r)| matches!(r, "window_open" | "pi_reset" | "experiment")) && !matches!(want.reason, "boost" | "exploration") && want.setpoint <= state.config.occupied_setpoint.max(state.config.default_setpoint) {
+    if last_write.is_some_and(|(_, r)| matches!(r, "window_open" | "pi_reset" | "experiment")) && !matches!(want.reason, "boost" | "exploration") && want.setpoint <= state.config.occupied_ceiling() {
         return Verdict::Exempt("window_close");
     }
     if commands.budget.allows(&want.room, now_ms, limit) {
@@ -1109,7 +1109,8 @@ pub async fn control_step(state: &AppState, now: NaiveDateTime, now_ms: i64) -> 
     if let Some((room, _)) = step.pending.as_ref().filter(|_| fresh) {
         for want in wants.iter().filter(|w| &w.room == room && !matches!(w.reason, "window_open" | "night" | "sleep")) {
             let old = current(&state.commanded.lock().unwrap(), want.node);
-            let target = clamp_setpoint(&readings, want.node, state.config.occupied_setpoint, state.failsafe.max_c());
+            let occupied = state.config.rooms.iter().find(|r| &r.name == room).map_or(state.config.occupied_setpoint, |r| state.config.occupied_for(r));
+            let target = clamp_setpoint(&readings, want.node, occupied, state.failsafe.max_c());
             if old.is_some_and(|o| (o - target).abs() < state.config.setpoint_deadband) {
                 continue;
             }
@@ -1633,6 +1634,30 @@ home_setpoint = 20.0
         for (name, now, p, windows, node, expected) in cases {
             assert_eq!(lookup(now, p, &windows, node), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn occupied_setpoint_never_undercuts_the_rooms_own_base() {
+        let config = Config::parse("default_setpoint = 18.0
+away_setpoint = 18.0
+occupied_setpoint = 20.0
+frost_setpoint = 7.0
+[[rooms]]
+name = 'wohnzimmer'
+nodes = [5]
+home_setpoint = 22.0
+[[rooms]]
+name = 'kueche'
+nodes = [8]
+").unwrap();
+        let go = |room: &str, node: u64| {
+            let p = presence(room, 1.0);
+            let held = p.as_ref().and_then(|p| p.detected(&config)).into_iter().collect();
+            desired(at(27, 15, 0), &config, p.as_ref(), &held, &HashSet::new(), &HashMap::new(), None).into_iter().find(|d| d.node == node).map(|d| (d.setpoint, d.reason)).unwrap()
+        };
+        assert_eq!(go("wohnzimmer", 5), (22.0, "occupied"));
+        assert_eq!(go("kueche", 8), (20.0, "occupied"));
+        assert_eq!(config.occupied_ceiling(), 22.0);
     }
 
     #[test]
