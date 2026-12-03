@@ -887,6 +887,8 @@ async fn small_steps_satisfied_rooms_and_a_silent_link_never_start_a_step_episod
     silent.values(20.0, 0.0, 18.0, 0);
     silent.values(20.0, 0.0, 22.0, 1);
     step(&silent.state, silent.t0 + 40 * MIN).await;
+    silent.report(5, silent.t0 + 41 * MIN);
+    step(&silent.state, silent.t0 + 41 * MIN).await;
     assert!([&small, &satisfied, &silent].iter().all(|r| r.frozen_events().is_empty() && r.frozen_alerts().is_empty()));
 }
 
@@ -917,7 +919,7 @@ async fn a_restart_keeps_the_pending_step_and_the_open_episode_from_the_lake() {
     let report = |attribute: &str, value: f64, at: i64| {
         first.sink.append(crate::lake::AttributeReport { ts: at * 1000, node: 5, endpoint: 1, cluster: 513, attribute: match attribute { "t" => 0, "d" => 8, _ => 18 }, dtype: "int".into(), v_i64: Some(if attribute == "d" { value as i64 } else { (value * 100.0) as i64 }), source: "subscription".into(), fw: "1".into(), ..Default::default() }).unwrap();
     };
-    for (t, setpoint) in [(-20, 1800.0), (-10, 2200.0)] {
+    for (t, setpoint) in [(-20, 1800.0), (-10, 2200.0), (0, 2200.0)] {
         report("t", 20.0, now_ms + t * min);
         report("d", 0.0, now_ms + t * min);
         report("s", setpoint / 100.0, now_ms + t * min);

@@ -241,7 +241,7 @@ impl Frozen {
         self.step = None;
         (self.since_us, self.nudged, self.nudged_us, self.reason) = (Some(now_us), false, None, Some(REASON_STEP));
         self.episodes_total += 1;
-        Some(json!({"aspect": "frozen", "state": "frozen", "reason": REASON_STEP, "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "raise": step.raise, "step_s": (now_us - step.at_us) / 1_000_000}))
+        Some(json!({"aspect": "frozen", "state": "frozen", "reason": REASON_STEP, "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "since_ms": now_us / 1000, "raise": step.raise, "step_s": (now_us - step.at_us) / 1_000_000}))
     }
 
     fn start(&mut self, cfg: &NodeHealthSection, now_us: i64) -> Option<Value> {
@@ -255,7 +255,7 @@ impl Frozen {
         }
         (self.since_us, self.nudged, self.nudged_us, self.reason) = (Some(now_us), false, None, Some("unchanged"));
         self.episodes_total += 1;
-        Some(json!({"aspect": "frozen", "state": "frozen", "reason": "unchanged", "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "unchanged_s": (now_us - candidate) / 1_000_000}))
+        Some(json!({"aspect": "frozen", "state": "frozen", "reason": "unchanged", "since_ms": now_us / 1000, "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "unchanged_s": (now_us - candidate) / 1_000_000}))
     }
 
     fn view(&self, now_us: i64) -> Value {
@@ -643,7 +643,17 @@ async fn adapt(state: &AppState, node: u64, health: Health, now_us: i64) {
 
 async fn frozen(state: &AppState, node: u64, health: Health, now_us: i64) {
     let cfg = &state.config.node_health;
-    if !cfg.frozen || health > Health::Degraded || state.failsafe.stopping() {
+    if !cfg.frozen {
+        return;
+    }
+    if health > Health::Degraded {
+        state.status.update_health(node, |r| {
+            if r.frozen.since_us.is_none() {
+                (r.frozen.step, r.frozen.candidate_us) = (None, None);
+            }
+        });
+    }
+    if health > Health::Degraded || state.failsafe.stopping() {
         return;
     }
     let ok = health == Health::Ok;
@@ -788,22 +798,29 @@ pub fn restore(state: &AppState, now_ms: i64) -> anyhow::Result<usize> {
     let root = state.sink.root();
     let replay_ms = min_us(cfg.frozen_min.max(cfg.frozen_step_min) * 2.0) / 1000;
     let nodes = state.config.all_nodes();
-    for (ts, node, attribute, value) in crate::window::lake_history(root, now_ms - replay_ms, now_ms).into_iter().filter(|r| nodes.contains(&r.1)) {
+    let mut newest: std::collections::BTreeMap<u64, i64> = Default::default();
+    for (ts, node, attribute, value) in crate::window::lake_history(root, now_ms - replay_ms, now_ms).into_iter().filter(|r| r.0 >= now_ms - replay_ms && nodes.contains(&r.1)) {
+        newest.insert(node, ts);
         state.status.update_health(node, |r| drop(r.frozen.observe(cfg, attribute, value, ts * 1000)));
+    }
+    for node in &nodes {
+        if newest.get(node).is_none_or(|t| now_ms - t >= min_us(cfg.silent_min) / 1000) {
+            state.status.update_health(*node, |r| (r.frozen.step, r.frozen.candidate_us) = (None, None));
+        }
     }
     let mut open: std::collections::BTreeMap<u64, i64> = Default::default();
     for r in crate::restore::records(root, lake::Table::Events, now_ms - RESTORE_EVENTS_MS, now_ms, &["kind", "detail"], &["node"], &[])? {
         let ([Some(k), Some(detail)], Some(node)) = (&r.text[..], r.num[0]) else { continue };
         let Some(d) = serde_json::from_str::<Value>(detail).ok().filter(|_| k == kind::NODE_HEALTH) else { continue };
         match (d["aspect"].as_str(), d["state"].as_str()) {
-            (Some("frozen"), Some("frozen")) => open.insert(node as u64, r.ts),
+            (Some("frozen"), Some("frozen")) => open.insert(node as u64, d["since_ms"].as_i64().unwrap_or(r.ts)),
             (Some("frozen"), Some("recovered")) => open.remove(&(node as u64)),
             _ => None,
         };
     }
-    for (node, ts) in &open {
+    for (node, since_ms) in &open {
         state.status.update_health(*node, |r| {
-            (r.frozen.since_us, r.frozen.nudged, r.frozen.step, r.frozen.reason) = (Some(ts * 1000), true, None, Some("restored"));
+            (r.frozen.since_us, r.frozen.nudged, r.frozen.step, r.frozen.reason) = (Some(since_ms * 1000), true, None, Some("restored"));
             r.frozen.episodes_total += 1;
         });
     }
