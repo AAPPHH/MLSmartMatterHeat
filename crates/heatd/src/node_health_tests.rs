@@ -717,6 +717,11 @@ impl Rig {
         }
     }
 
+    fn nudging() -> Rig {
+        rig_with(&format!("{FAST}frozen_nudge = true
+"))
+    }
+
     fn frozen_events(&self) -> Vec<Value> {
         self.events().into_iter().filter(|e| e["aspect"] == "frozen").collect()
     }
@@ -728,7 +733,7 @@ impl Rig {
 
 #[tokio::test]
 async fn heating_requested_while_temperature_and_valve_stay_unchanged_fires_after_the_window_nudges_once_and_alerts() {
-    let r = rig();
+    let r = Rig::nudging();
     r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
     r.hold(20.0, 1.0, 22.0, 0, 59).await;
     assert!(r.frozen_events().is_empty() && r.frozen_alerts().is_empty() && r.mock.setpoint_writes().is_empty());
@@ -742,7 +747,7 @@ async fn heating_requested_while_temperature_and_valve_stay_unchanged_fires_afte
     let found = r.frozen_alerts();
     assert_eq!(found.len(), 1);
     let text = found[0]["text"].as_str().unwrap();
-    assert!(text.starts_with("a (Node 5): Das Thermostat hängt") && text.contains("Batterie kurz raus"), "{text}");
+    assert!(text.starts_with("a (Node 5): Thermostat reagiert nicht (vermutlich E1)") && text.contains("Ventilstift"), "{text}");
     let view = r.state.status.node_health_view(5, r.t0 + 90 * MIN).unwrap();
     assert_eq!((view["frozen"]["state"].clone(), view["frozen"]["episodes_total"].clone()), ("frozen".into(), 1.into()));
 }
@@ -760,7 +765,7 @@ async fn frost_window_setpoints_satisfied_rooms_and_unadapted_valves_never_count
 
 #[tokio::test]
 async fn a_frozen_episode_ends_when_the_valve_moves_or_the_temperature_changes_and_the_setpoint_is_restored() {
-    let r = rig();
+    let r = Rig::nudging();
     r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
     r.hold(20.0, 1.0, 22.0, 0, 65).await;
     assert_eq!(r.frozen_alerts().len(), 1);
@@ -771,7 +776,7 @@ async fn a_frozen_episode_ends_when_the_valve_moves_or_the_temperature_changes_a
     assert!(ended["recovered_after_nudge"] == true && ended["nudged"] == true);
     r.hold(20.0, 45.0, 22.0, 67, 70).await;
     assert_eq!(r.mock.setpoint_writes(), vec![(5, 21.5), (5, 22.0)]);
-    let again = rig();
+    let again = Rig::nudging();
     again.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
     again.hold(20.0, 1.0, 22.0, 0, 65).await;
     again.feed(5, 20.5, 1.0, 21.5, again.t0 + 66 * MIN);
@@ -793,7 +798,7 @@ async fn a_silent_node_or_disabled_detection_never_reports_a_frozen_thermostat()
 
 #[tokio::test]
 async fn a_setpoint_dip_while_values_stay_frozen_keeps_one_episode_one_nudge_and_one_alert() {
-    let r = rig();
+    let r = Rig::nudging();
     r.state.commanded.lock().unwrap().test_sent(5, 22.0, 19.0, 1);
     r.hold(20.0, 1.0, 22.0, 0, 65).await;
     r.hold(20.0, 1.0, 18.0, 66, 70).await;
@@ -803,4 +808,131 @@ async fn a_setpoint_dip_while_values_stay_frozen_keeps_one_episode_one_nudge_and
     assert!(events.iter().all(|e| e["state"] != "recovered"));
     assert_eq!(events.iter().filter(|e| e["stage"] == "lower").count(), 1);
     assert_eq!(r.frozen_alerts().len(), 1);
+}
+
+impl Rig {
+    async fn tick_to(&self, from_min: i64, to_min: i64) {
+        for k in from_min * 2..=to_min * 2 {
+            let at = self.t0 + k * MIN / 2;
+            self.report(5, at);
+            step(&self.state, at).await;
+        }
+    }
+
+    fn values(&self, temperature: f64, demand: f64, setpoint: f64, at_min: i64) {
+        self.feed(5, temperature, demand, setpoint, self.t0 + at_min * MIN);
+    }
+}
+
+#[tokio::test]
+async fn a_setpoint_raise_without_any_reaction_starts_an_episode_with_an_immediate_alert_and_no_nudge() {
+    let r = rig();
+    r.values(20.0, 0.0, 18.0, 0);
+    r.values(20.0, 0.0, 22.0, 1);
+    r.tick_to(1, 30).await;
+    assert!(r.frozen_events().is_empty() && r.frozen_alerts().is_empty());
+    r.tick_to(31, 33).await;
+    let events = r.frozen_events();
+    assert_eq!((events[0]["state"].clone(), events[0]["reason"].clone()), ("frozen".into(), "no_response_to_step".into()));
+    assert_eq!(r.frozen_alerts().len(), 1);
+    assert!(r.mock.setpoint_writes().is_empty());
+    assert_eq!(r.state.status.node_health_view(5, r.t0 + 33 * MIN).unwrap()["frozen"]["reason"], "no_response_to_step");
+}
+
+#[tokio::test]
+async fn a_setpoint_raise_that_moves_the_valve_or_the_temperature_never_fires() {
+    for (temperature, demand) in [(20.0, 40.0), (20.5, 0.0)] {
+        let r = rig();
+        r.values(20.0, 0.0, 18.0, 0);
+        r.values(20.0, 0.0, 22.0, 1);
+        r.tick_to(1, 10).await;
+        r.values(temperature, demand, 22.0, 11);
+        r.tick_to(11, 60).await;
+        assert!(r.frozen_events().is_empty() && r.frozen_alerts().is_empty(), "{temperature} {demand}");
+    }
+}
+
+#[tokio::test]
+async fn a_lowering_fires_only_while_the_valve_stays_open_and_never_when_it_drops_to_zero_or_was_closed() {
+    let r = rig();
+    r.values(20.0, 12.0, 22.0, 0);
+    r.values(20.0, 12.0, 18.0, 1);
+    r.tick_to(1, 10).await;
+    r.values(20.0, 0.0, 18.0, 11);
+    r.tick_to(11, 60).await;
+    assert!(r.frozen_events().is_empty());
+    let closed = rig();
+    closed.values(20.0, 0.0, 22.0, 0);
+    closed.values(20.0, 0.0, 18.0, 1);
+    closed.tick_to(1, 60).await;
+    assert!(closed.frozen_events().is_empty());
+    let stuck = rig();
+    stuck.values(20.0, 12.0, 22.0, 0);
+    stuck.values(20.0, 12.0, 18.0, 1);
+    stuck.tick_to(1, 33).await;
+    assert_eq!(stuck.frozen_events()[0]["reason"], "no_response_to_step");
+}
+
+#[tokio::test]
+async fn small_steps_satisfied_rooms_and_a_silent_link_never_start_a_step_episode() {
+    let small = rig();
+    small.values(20.0, 0.0, 20.5, 0);
+    small.values(20.0, 0.0, 21.5, 1);
+    small.tick_to(1, 60).await;
+    let satisfied = rig();
+    satisfied.values(20.0, 0.0, 18.0, 0);
+    satisfied.values(20.0, 0.0, 20.0, 1);
+    satisfied.tick_to(1, 60).await;
+    let silent = rig();
+    silent.values(20.0, 0.0, 18.0, 0);
+    silent.values(20.0, 0.0, 22.0, 1);
+    step(&silent.state, silent.t0 + 40 * MIN).await;
+    assert!([&small, &satisfied, &silent].iter().all(|r| r.frozen_events().is_empty() && r.frozen_alerts().is_empty()));
+}
+
+#[tokio::test]
+async fn a_step_episode_ends_when_the_values_move_again() {
+    let r = rig();
+    r.values(20.0, 0.0, 18.0, 0);
+    r.values(20.0, 0.0, 22.0, 1);
+    r.tick_to(1, 40).await;
+    assert_eq!(r.frozen_alerts().len(), 1);
+    r.values(20.0, 35.0, 22.0, 41);
+    assert!(r.frozen_alerts().is_empty());
+    assert_eq!(r.frozen_events().iter().filter(|e| e["state"] == "recovered").count(), 1);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_pending_step_and_the_open_episode_from_the_lake() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockController::new(1));
+    mock.add_node(5, 19.0, 19.0);
+    mock.add_node(6, 19.0, 19.0);
+    let config = format!("{CONFIG}{FAST}
+{ROOMS}");
+    let first = state_with(dir.path(), mock.clone(), &config);
+    first.status.register_nodes([5, 6]);
+    let now_ms = crate::lake::now_us() / 1000;
+    let min = 60_000;
+    let report = |attribute: &str, value: f64, at: i64| {
+        first.sink.append(crate::lake::AttributeReport { ts: at * 1000, node: 5, endpoint: 1, cluster: 513, attribute: match attribute { "t" => 0, "d" => 8, _ => 18 }, dtype: "int".into(), v_i64: Some(if attribute == "d" { value as i64 } else { (value * 100.0) as i64 }), source: "subscription".into(), fw: "1".into(), ..Default::default() }).unwrap();
+    };
+    for (t, setpoint) in [(-20, 1800.0), (-10, 2200.0)] {
+        report("t", 20.0, now_ms + t * min);
+        report("d", 0.0, now_ms + t * min);
+        report("s", setpoint / 100.0, now_ms + t * min);
+    }
+    first.sink.append(crate::lake::Event::now(crate::lake::kind::NODE_HEALTH, "heatd").with_node(6).with_detail(json!({"aspect": "frozen", "state": "frozen"}))).unwrap();
+    first.sink.flush().unwrap();
+    drop(first);
+    let fresh = state_with(dir.path(), mock, &config);
+    fresh.status.register_nodes([5, 6]);
+    assert_eq!(restore(&fresh, now_ms + 5_000).unwrap(), 1);
+    let (pending, open) = (fresh.status.node_health_view(5, now_ms * 1000).unwrap(), fresh.status.node_health_view(6, now_ms * 1000).unwrap());
+    assert_eq!((pending["frozen"]["state"].clone(), open["frozen"]["state"].clone()), ("ok".into(), "frozen".into()));
+    assert!(pending["frozen"]["step_age_s"].as_f64().unwrap() >= 590.0);
+    let at = now_ms * 1000 + 25 * MIN;
+    fresh.status.node_report(5, at);
+    step(&fresh, at).await;
+    assert_eq!(fresh.status.node_health_view(5, at).unwrap()["frozen"]["reason"], "no_response_to_step");
 }

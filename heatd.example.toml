@@ -277,7 +277,9 @@ frozen = true
 frozen_gap_c = 1.0
 frozen_demand_max = 5.0
 frozen_min = 60.0
-frozen_nudge = true
+frozen_nudge = false
+frozen_step_c = 2.0
+frozen_step_min = 30.0
 
 [http]
 trusted_subnets = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"]

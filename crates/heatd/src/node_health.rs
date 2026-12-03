@@ -11,6 +11,8 @@ use tokio::task::JoinSet;
 
 const SOURCE: &str = "heatd";
 const MAX_DOUBLINGS: u32 = 16;
+const REASON_STEP: &str = "no_response_to_step";
+const RESTORE_EVENTS_MS: i64 = 24 * 3_600_000;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -41,11 +43,13 @@ pub struct NodeHealthSection {
     pub frozen_demand_max: f64,
     pub frozen_min: f64,
     pub frozen_nudge: bool,
+    pub frozen_step_c: f64,
+    pub frozen_step_min: f64,
 }
 
 impl Default for NodeHealthSection {
     fn default() -> Self {
-        Self { enabled: true, tick_s: 30.0, silent_min: 10.0, unreachable_min: 30.0, min_gap_s: 60.0, backoff_start_s: 120.0, backoff_max_min: 10.0, reset_gap_min: 30.0, max_restarts: 1, restart_grace_s: 180.0, unreachable_backoff_max_min: 240.0, verify_min: 10.0, tolerance_c: 0.3, alert_retries: 3, max_restarts_per_day: 2, max_resubscribes_per_day: 24, adapt_nudge: true, adapt_nudge_delay_s: 120.0, adapt_restore_delay_s: 120.0, adapt_nudge_c: 0.5, adapt_success_min: 10.0, frozen: true, frozen_gap_c: 1.0, frozen_demand_max: 5.0, frozen_min: 60.0, frozen_nudge: true }
+        Self { enabled: true, tick_s: 30.0, silent_min: 10.0, unreachable_min: 30.0, min_gap_s: 60.0, backoff_start_s: 120.0, backoff_max_min: 10.0, reset_gap_min: 30.0, max_restarts: 1, restart_grace_s: 180.0, unreachable_backoff_max_min: 240.0, verify_min: 10.0, tolerance_c: 0.3, alert_retries: 3, max_restarts_per_day: 2, max_resubscribes_per_day: 24, adapt_nudge: true, adapt_nudge_delay_s: 120.0, adapt_restore_delay_s: 120.0, adapt_nudge_c: 0.5, adapt_success_min: 10.0, frozen: true, frozen_gap_c: 1.0, frozen_demand_max: 5.0, frozen_min: 60.0, frozen_nudge: false, frozen_step_c: 2.0, frozen_step_min: 30.0 }
     }
 }
 
@@ -144,12 +148,22 @@ impl Aspect {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Step {
+    pub at_us: i64,
+    pub raise: bool,
+    pub temperature: f64,
+    pub demand: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Frozen {
     pub temperature: Option<f64>,
     pub demand: Option<f64>,
     pub setpoint: Option<f64>,
     pub candidate_us: Option<i64>,
+    pub step: Option<Step>,
+    pub reason: Option<&'static str>,
     pub since_us: Option<i64>,
     pub nudged: bool,
     pub nudged_us: Option<i64>,
@@ -174,7 +188,13 @@ impl Frozen {
             _ => &mut self.setpoint,
         };
         let changed = moving && slot.is_some() && *slot != value;
+        let previous = if moving { None } else { *slot };
         *slot = value;
+        if moving {
+            self.react(cfg);
+        } else {
+            self.arm(cfg, previous, value, now_us);
+        }
         let requested = self.requested(cfg);
         if requested && !changed {
             self.candidate_us.get_or_insert(now_us);
@@ -187,22 +207,59 @@ impl Frozen {
             return None;
         }
         self.candidate_us = requested.then_some(now_us);
+        self.reason = None;
         let since = self.since_us.take()?;
         Some(json!({"aspect": "frozen", "state": "recovered", "episode_s": (now_us - since) / 1_000_000, "nudged": self.nudged, "demand": self.demand, "recovered_after_nudge": self.nudged_us.is_some_and(|t| now_us - t <= min_us(cfg.adapt_success_min))}))
     }
 
+    fn arm(&mut self, cfg: &NodeHealthSection, previous: Option<f64>, value: Option<f64>, now_us: i64) {
+        let (Some(from), Some(to)) = (previous, value) else { return };
+        let (Some(temperature), Some(demand)) = (self.temperature, self.demand) else { return };
+        let raise = to > from;
+        let expects = if raise { to - temperature >= cfg.frozen_gap_c && demand <= cfg.frozen_demand_max } else { to < temperature && demand > 0.0 };
+        if self.since_us.is_none() && (to - from).abs() >= cfg.frozen_step_c && expects {
+            self.step = Some(Step { at_us: now_us, raise, temperature, demand });
+        }
+    }
+
+    fn react(&mut self, cfg: &NodeHealthSection) {
+        let Some(step) = self.step else { return };
+        let moved = self.temperature != Some(step.temperature);
+        let answered = self.demand.is_some_and(|d| if step.raise { d > cfg.frozen_demand_max } else { d == 0.0 || d != step.demand });
+        if moved || answered {
+            self.step = None;
+        }
+    }
+
+    fn start_step(&mut self, cfg: &NodeHealthSection, now_us: i64) -> Option<Value> {
+        let step = self.step.filter(|s| self.since_us.is_none() && now_us - s.at_us >= min_us(cfg.frozen_step_min))?;
+        let (setpoint, temperature) = self.setpoint.zip(self.temperature)?;
+        if if step.raise { setpoint - temperature < cfg.frozen_gap_c } else { setpoint >= temperature } {
+            self.step = None;
+            return None;
+        }
+        self.step = None;
+        (self.since_us, self.nudged, self.nudged_us, self.reason) = (Some(now_us), false, None, Some(REASON_STEP));
+        self.episodes_total += 1;
+        Some(json!({"aspect": "frozen", "state": "frozen", "reason": REASON_STEP, "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "raise": step.raise, "step_s": (now_us - step.at_us) / 1_000_000}))
+    }
+
     fn start(&mut self, cfg: &NodeHealthSection, now_us: i64) -> Option<Value> {
+        self.start_step(cfg, now_us).or_else(|| self.start_unchanged(cfg, now_us))
+    }
+
+    fn start_unchanged(&mut self, cfg: &NodeHealthSection, now_us: i64) -> Option<Value> {
         let candidate = self.candidate_us?;
         if self.since_us.is_some() || now_us - candidate < min_us(cfg.frozen_min) || !self.requested(cfg) {
             return None;
         }
-        (self.since_us, self.nudged, self.nudged_us) = (Some(now_us), false, None);
+        (self.since_us, self.nudged, self.nudged_us, self.reason) = (Some(now_us), false, None, Some("unchanged"));
         self.episodes_total += 1;
-        Some(json!({"aspect": "frozen", "state": "frozen", "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "unchanged_s": (now_us - candidate) / 1_000_000}))
+        Some(json!({"aspect": "frozen", "state": "frozen", "reason": "unchanged", "temperature": self.temperature, "setpoint": self.setpoint, "demand": self.demand, "unchanged_s": (now_us - candidate) / 1_000_000}))
     }
 
     fn view(&self, now_us: i64) -> Value {
-        json!({"state": if self.since_us.is_some() { "frozen" } else { "ok" }, "since_ts": self.since_us.map(|t| t / 1000), "since_age_s": age(now_us, self.since_us), "candidate_age_s": age(now_us, self.candidate_us), "nudged": self.since_us.is_some() && self.nudged, "nudges_total": self.nudges_total, "episodes_total": self.episodes_total})
+        json!({"state": if self.since_us.is_some() { "frozen" } else { "ok" }, "reason": self.reason, "step_age_s": age(now_us, self.step.map(|s| s.at_us)), "since_ts": self.since_us.map(|t| t / 1000), "since_age_s": age(now_us, self.since_us), "candidate_age_s": age(now_us, self.candidate_us), "nudged": self.since_us.is_some() && self.nudged, "nudges_total": self.nudges_total, "episodes_total": self.episodes_total})
     }
 }
 
@@ -594,6 +651,9 @@ async fn frozen(state: &AppState, node: u64, health: Health, now_us: i64) {
         if !ok && r.frozen.since_us.is_none() {
             r.frozen.candidate_us = None;
         }
+        if (!ok || r.adapt.since_us.is_some()) && r.frozen.since_us.is_none() {
+            r.frozen.step = None;
+        }
         let started = if !ok || r.adapt.since_us.is_some() { None } else { r.frozen.start(cfg, now_us) };
         let f = &r.frozen;
         let stage = match (f.restore_due_us, f.since_us) {
@@ -604,7 +664,7 @@ async fn frozen(state: &AppState, node: u64, health: Health, now_us: i64) {
         (started, stage)
     });
     if let Some(detail) = started {
-        eprintln!("node {node}: thermostat frozen (heating requested, temperature and valve unchanged)");
+        eprintln!("node {node}: thermostat frozen ({})", detail["reason"].as_str().unwrap_or("?"));
         emit(state, node, detail);
     }
     if let Some(stage) = stage {
@@ -669,11 +729,10 @@ pub fn alerts(state: &AppState) -> Vec<Value> {
             out.push(json!({"id": format!("valve_not_adapted:{node}@{}", since / 1000), "title": "Heizung: Thermostat", "text": format!("{}: Das Thermostat zeigt „Ad“ und das Ventil steht ganz offen. Bitte + und − gleichzeitig 3 Sekunden drücken.", label(state, node))}));
         }
     }
-    let now_us = lake::now_us();
     for (node, n) in state.status.nodes_snapshot() {
         let f = &n.health.frozen;
-        if let Some((since, candidate)) = f.since_us.zip(f.candidate_us).filter(|_| f.nudged || !state.config.node_health.frozen_nudge) {
-            out.push(json!({"id": format!("thermostat_frozen:{node}@{}", since / 1000), "title": "Heizung: Thermostat", "text": format!("{}: Das Thermostat hängt (Messwert und Ventil bewegen sich seit {} nicht, obwohl geheizt werden soll). Bitte Batterie kurz raus und wieder rein.", label(state, node), crate::report::dur((now_us - candidate) as f64 / 1e6))}));
+        if let Some(since) = f.since_us.filter(|_| f.nudged || !state.config.node_health.frozen_nudge) {
+            out.push(json!({"id": format!("thermostat_frozen:{node}@{}", since / 1000), "title": "Heizung: Thermostat", "text": format!("{}: Thermostat reagiert nicht (vermutlich E1). Display prüfen: steht dort E1, eine Taste drücken. Kommt E1 wieder: Kopf abschrauben, prüfen ob der Ventilstift frei federt, wieder aufschrauben, + und − 3 s halten.", label(state, node))}));
         }
     }
     out.sort_by_key(|a| a["id"].as_str().and_then(|id| id.rsplit_once('@')).and_then(|(_, since)| since.parse::<i64>().ok()).unwrap_or(i64::MAX));
@@ -714,8 +773,39 @@ fn line(v: &Value) -> String {
         Some("adaptation") if v["state"] == "adapted" => format!("Ventil adaptiert nach {} s (Anstoss {})", v["episode_s"], if v["recovered_after_nudge"] == true { "wirksam" } else { "nicht wirksam" }),
         Some("frozen") if v["action"].is_string() => format!("Aufwach-Anstoss ({}) auf {}", text("stage"), v["written"]),
         Some("frozen") if v["state"] == "recovered" => format!("Thermostat wieder in Bewegung nach {} s (Anstoss {})", v["episode_s"], if v["recovered_after_nudge"] == true { "wirksam" } else { "nicht wirksam" }),
+        Some("frozen") if v["reason"] == REASON_STEP => format!("Thermostat haengt (keine Reaktion auf Sollwertsprung seit {} s)", v["step_s"]),
         Some("frozen") => format!("Thermostat haengt (Messwert und Ventil seit {} s unveraendert, Heizen angefordert)", v["unchanged_s"]),
         Some("adaptation") => "Ventil nicht adaptiert (Anzeige Ad, Ventil ganz offen)".into(),
         _ => format!("{} -> {} (stumm seit {} s, Versuche {}, Stoerzeit {} s)", text("from"), text("to"), v["silent_s"], v["attempts"], v["episode_s"]),
     }
+}
+
+pub fn restore(state: &AppState, now_ms: i64) -> anyhow::Result<usize> {
+    let cfg = &state.config.node_health;
+    if !cfg.frozen {
+        return Ok(0);
+    }
+    let root = state.sink.root();
+    let replay_ms = min_us(cfg.frozen_min.max(cfg.frozen_step_min) * 2.0) / 1000;
+    let nodes = state.config.all_nodes();
+    for (ts, node, attribute, value) in crate::window::lake_history(root, now_ms - replay_ms, now_ms).into_iter().filter(|r| nodes.contains(&r.1)) {
+        state.status.update_health(node, |r| drop(r.frozen.observe(cfg, attribute, value, ts * 1000)));
+    }
+    let mut open: std::collections::BTreeMap<u64, i64> = Default::default();
+    for r in crate::restore::records(root, lake::Table::Events, now_ms - RESTORE_EVENTS_MS, now_ms, &["kind", "detail"], &["node"], &[])? {
+        let ([Some(k), Some(detail)], Some(node)) = (&r.text[..], r.num[0]) else { continue };
+        let Some(d) = serde_json::from_str::<Value>(detail).ok().filter(|_| k == kind::NODE_HEALTH) else { continue };
+        match (d["aspect"].as_str(), d["state"].as_str()) {
+            (Some("frozen"), Some("frozen")) => open.insert(node as u64, r.ts),
+            (Some("frozen"), Some("recovered")) => open.remove(&(node as u64)),
+            _ => None,
+        };
+    }
+    for (node, ts) in &open {
+        state.status.update_health(*node, |r| {
+            (r.frozen.since_us, r.frozen.nudged, r.frozen.step, r.frozen.reason) = (Some(ts * 1000), true, None, Some("restored"));
+            r.frozen.episodes_total += 1;
+        });
+    }
+    Ok(open.len())
 }

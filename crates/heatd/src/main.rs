@@ -314,6 +314,10 @@ async fn serve(config: Config) -> Result<()> {
         Ok(n) => println!("manual hold restore: {n} holds"),
         Err(e) => eprintln!("manual hold restore: {e:#}"),
     }
+    match node_health::restore(&state, lake::now_us() / 1000) {
+        Ok(n) => println!("frozen restore: {n} episodes"),
+        Err(e) => eprintln!("frozen restore: {e:#}"),
+    }
     match experiment::restore(&state, lake::now_us() / 1000) {
         Ok(s) => println!("messfahrt restore: {s}"),
         Err(e) => eprintln!("messfahrt restore: {e:#}"),

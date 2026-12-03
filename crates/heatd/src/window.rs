@@ -251,6 +251,17 @@ fn parquet_history(root: &Path, from_ms: i64, to_ms: i64) -> anyhow::Result<Vec<
     Ok(rows.flatten().filter_map(|(ts, node, attribute, v)| history_attribute(THERMOSTAT_CLUSTER, attribute, v).map(|(n, v)| (ts, node, n, v))).collect())
 }
 
+pub fn lake_history(root: &Path, from_ms: i64, to_ms: i64) -> Vec<(i64, u64, &'static str, f64)> {
+    let mut rows = parquet_history(root, from_ms, to_ms).unwrap_or_else(|e| {
+        eprintln!("window history: {e:#}");
+        Vec::new()
+    });
+    rows.extend(raw_history(root, from_ms, to_ms));
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+    rows.dedup_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2));
+    rows
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
@@ -481,13 +492,7 @@ impl Windows {
 
     pub fn rebuild(&mut self, config: &Config, root: &Path, now_ms: i64) -> usize {
         let from = now_ms - (config.supply.learn_days * 86_400_000.0) as i64;
-        let mut rows = parquet_history(root, from, now_ms).unwrap_or_else(|e| {
-            eprintln!("window history: {e:#}");
-            Vec::new()
-        });
-        rows.extend(raw_history(root, from, now_ms));
-        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
-        rows.dedup_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2));
+        let rows = lake_history(root, from, now_ms);
         for (ts, node, attribute, v) in &rows {
             self.observe(config, *node, attribute, *v, *ts);
             if *attribute == LOCAL_TEMPERATURE {
