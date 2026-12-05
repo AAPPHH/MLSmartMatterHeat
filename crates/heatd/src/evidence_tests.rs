@@ -102,14 +102,14 @@ fn alert_diff_raises_and_clears_once_and_survives_restart() {
     let chain = chain_in(dir.path());
     let a = json!({"id": "x@1", "title": "T", "text": "Thermostat „E1“"});
     let mut alerts = Alerts::default();
-    let first = alerts.diff(&[a.clone()], true);
+    let first = alerts.diff(std::slice::from_ref(&a), true);
     assert_eq!(first.iter().map(|e| e.0).collect::<Vec<_>>(), ["alert_raised"]);
-    assert!(alerts.diff(&[a.clone()], true).is_empty());
+    assert!(alerts.diff(std::slice::from_ref(&a), true).is_empty());
     for (event, details) in first {
         chain.append(event, details, t(1)).unwrap();
     }
     let mut again = Alerts::restore(&chain);
-    assert!(again.diff(&[a.clone()], true).is_empty());
+    assert!(again.diff(std::slice::from_ref(&a), true).is_empty());
     let cleared = again.diff(&[], true);
     assert_eq!((cleared[0].0, cleared[0].1["text"].as_str()), ("alert_cleared", Some("Thermostat „E1“")));
 }
@@ -149,12 +149,12 @@ fn restart_does_not_clear_alerts_before_settled() {
     let dir = tempfile::tempdir().unwrap();
     let chain = chain_in(dir.path());
     let a = json!({"id": "valve_not_adapted:5@1", "title": "T", "text": "Ad"});
-    for (event, details) in Alerts::default().diff(&[a.clone()], true) {
+    for (event, details) in Alerts::default().diff(std::slice::from_ref(&a), true) {
         chain.append(event, details, t(1)).unwrap();
     }
     let mut restarted = Alerts::restore(&chain);
     assert!(restarted.diff(&[], false).is_empty());
-    assert!(restarted.diff(&[a.clone()], true).is_empty());
+    assert!(restarted.diff(std::slice::from_ref(&a), true).is_empty());
     assert_eq!(restarted.diff(&[], true)[0].0, "alert_cleared");
     let mut after = Alerts::restore(&chain);
     assert!(after.diff(&[], false).is_empty());

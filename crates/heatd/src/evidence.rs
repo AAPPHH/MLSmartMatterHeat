@@ -43,7 +43,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.is_ascii() {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
         bail!("bad hex");
     }
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|e| anyhow!(e))).collect()
@@ -495,6 +495,10 @@ pub fn spawn(state: AppState) {
     }
     let chain = Arc::new(Chain::new(cfg.dir_in(&state.config.data_dir).join("log.jsonl")));
     let recorder = Arc::new(Mutex::new(Recorder::new(&state.config, config_path(), state.evidence.clone())));
+    if let Err(e) = chain.verify() {
+        eprintln!("evidence: chain check failed: {e:#}");
+        state.evidence.set_error(Some(format!("chain check failed: {e:#}")));
+    }
     let (anchor_chain, interval, view) = (chain.clone(), Duration::from_secs(cfg.interval_min.max(1) * 60), state.evidence.clone());
     let nh = &state.config.node_health;
     let settle = Duration::from_secs_f64((nh.unreachable_min.max(nh.verify_min) + 1.0) * 60.0);
