@@ -1,11 +1,11 @@
 use crate::config::Config;
 use crate::http::AppState;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -139,7 +139,17 @@ impl Chain {
 
     pub fn entries(&self) -> Result<Vec<Value>> {
         let Ok(text) = std::fs::read_to_string(&self.path) else { return Ok(Vec::new()) };
-        text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).with_context(|| "bad chain line")).collect()
+        let torn = !text.ends_with('\n') && !text.is_empty();
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut out = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            match serde_json::from_str(l) {
+                Ok(v) => out.push(v),
+                Err(_) if torn && i + 1 == lines.len() => {}
+                Err(e) => return Err(anyhow!(e).context(format!("bad chain line {}", i + 1))),
+            }
+        }
+        Ok(out)
     }
 
     pub fn head(&self) -> Result<Option<Head>> {
@@ -149,6 +159,40 @@ impl Chain {
     pub fn append(&self, event: &str, details: Value, now: DateTime<Utc>) -> Result<Head> {
         let _guard = self.lock.lock().unwrap();
         std::fs::create_dir_all(self.dir())?;
+        let lock = OpenOptions::new().create(true).write(true).truncate(false).open(self.dir().join("log.lock"))?;
+        lock.lock()?;
+        let result = self.append_locked(event, details, now);
+        let _ = lock.unlock();
+        result
+    }
+
+    fn recover(&self, now: DateTime<Utc>) -> Result<()> {
+        let Ok(bytes) = std::fs::read(&self.path) else { return Ok(()) };
+        if bytes.last().is_none_or(|c| *c == b'\n') {
+            return Ok(());
+        }
+        let cut = bytes.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
+        let tail = &bytes[cut..];
+        if serde_json::from_slice::<Value>(tail).is_ok() {
+            let mut file = OpenOptions::new().append(true).open(&self.path)?;
+            file.write_all(b"
+")?;
+            return file.sync_all().map_err(Into::into);
+        }
+        let sha = sha_hex(tail);
+        let side = self.dir().join(format!("log.jsonl.torn-{}", &sha[..16]));
+        std::fs::write(&side, tail)?;
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        file.set_len(cut as u64)?;
+        file.sync_all()?;
+        self.append_locked("chain_recovered", json!({"fragment_sha256": sha, "fragment_bytes": tail.len() as u64, "fragment_file": side.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()}), now)?;
+        Ok(())
+    }
+
+    fn append_locked(&self, event: &str, details: Value, now: DateTime<Utc>) -> Result<Head> {
+        if event != "chain_recovered" {
+            self.recover(now)?;
+        }
         let prior = self.head()?;
         let (seq, prev) = prior.map_or((0, ZERO.to_string()), |h| (h.seq + 1, h.hash));
         let mut entry = json!({"seq": seq, "recorded_utc": now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string(), "event": event, "details": details, "prev": prev});
@@ -156,11 +200,7 @@ impl Chain {
         entry["hash"] = Value::String(hash.clone());
         let mut line = canonical(&entry)?;
         line.push('\n');
-        let needs_break = std::fs::read(&self.path).map(|b| b.last().is_some_and(|c| *c != b'\n')).unwrap_or(false);
         let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        if needs_break {
-            file.write_all(b"\n")?;
-        }
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
         Ok(Head { seq, hash })
@@ -217,7 +257,9 @@ pub fn reply_granted(reply: &[u8]) -> bool {
 }
 
 pub fn tsa_label(url: &str) -> String {
-    let host = url.split_once("://").map_or(url, |(_, r)| r).split(['/', ':']).next().unwrap_or("tsa");
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority).split(':').next().unwrap_or("tsa");
     host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
 }
 
@@ -228,12 +270,12 @@ fn nonce() -> [u8; 8] {
     hasher.finish().to_be_bytes()
 }
 
-fn post_query(url: &str, query: &[u8]) -> Result<Vec<u8>> {
+fn post_query(url: &str, label: &str, query: &[u8]) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(TSA_TIMEOUT)).build().into();
-    let mut response = agent.post(url).header("Content-Type", "application/timestamp-query").send(query).map_err(|e| anyhow!("{url}: {e}"))?;
-    let body = response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| anyhow!("{url}: {e}"))?;
+    let mut response = agent.post(url).header("Content-Type", "application/timestamp-query").send(query).map_err(|e| anyhow!("{label}: {}", e.to_string().replace(url, label)))?;
+    let body = response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| anyhow!("{label}: {}", e.to_string().replace(url, label)))?;
     if !reply_granted(&body) {
-        bail!("{url}: timestamp not granted");
+        bail!("{label}: timestamp not granted");
     }
     Ok(body)
 }
@@ -246,12 +288,17 @@ struct View {
     last_anchor_utc: Option<String>,
     last_seq: Option<u64>,
     tsa_ok: BTreeMap<String, bool>,
+    last_error: Option<String>,
 }
 
 impl Evidence {
     pub fn view(&self) -> Value {
         let v = self.0.lock().unwrap();
-        json!({"last_anchor_utc": v.last_anchor_utc, "last_seq": v.last_seq, "tsa_ok": v.tsa_ok})
+        json!({"last_anchor_utc": v.last_anchor_utc, "last_seq": v.last_seq, "tsa_ok": v.tsa_ok, "last_error": v.last_error})
+    }
+
+    pub fn set_error(&self, error: Option<String>) {
+        self.0.lock().unwrap().last_error = error;
     }
 }
 
@@ -301,7 +348,7 @@ impl Recorder {
         Self { cfg: config.evidence.clone(), data_dir: PathBuf::from(&config.data_dir), config_path, info, cache: HashMap::new(), known_config: None, started: false, view }
     }
 
-    fn manifest(&mut self) -> Result<(String, usize, usize, String)> {
+    fn manifest(&mut self) -> Result<(usize, String, usize, String)> {
         let mut files = Vec::new();
         collect(&self.data_dir.join("raw"), &self.data_dir, &mut files);
         if let Some(name) = self.config_path.file_name() {
@@ -327,7 +374,7 @@ impl Recorder {
             }
             text.push_str(&format!("{}  {}  {}\n", entry.2, entry.0, rel));
         }
-        Ok((text, files.len(), changed, config_sha))
+        Ok((text.lines().count(), text, changed, config_sha))
     }
 
     fn startup(&mut self, chain: &Chain, config_sha: &str, now: DateTime<Utc>) -> Result<()> {
@@ -344,21 +391,27 @@ impl Recorder {
         Ok(())
     }
 
-    pub fn run(&mut self, chain: &Chain, now: DateTime<Utc>) -> Result<Head> {
-        let (text, files, changed, config_sha) = self.manifest()?;
+    pub fn run(&mut self, chain: &Chain, now: impl Fn() -> DateTime<Utc>) -> Result<Head> {
+        let (files, text, changed, config_sha) = self.manifest()?;
+        let now = now();
         if !self.started {
             self.startup(chain, &config_sha, now)?;
         } else if self.known_config.as_deref() != Some(config_sha.as_str()) {
             chain.append("config_changed", json!({"config_sha256": config_sha, "previous_config_sha256": self.known_config.clone().unwrap_or_default()}), now)?;
             self.known_config = Some(config_sha.clone());
         }
-        let name = format!("manifest-{}.sha256", now.format("%Y%m%dT%H%M%SZ"));
         std::fs::create_dir_all(chain.dir())?;
-        let tmp = chain.dir().join(format!("{name}.tmp"));
-        let mut file = std::fs::File::create(&tmp)?;
+        let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let mut name = format!("manifest-{stamp}.sha256");
+        let mut file = loop {
+            match OpenOptions::new().write(true).create_new(true).open(chain.dir().join(&name)) {
+                Ok(file) => break file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => name = format!("manifest-{stamp}-{}.sha256", name.matches('-').count()),
+                Err(e) => return Err(e.into()),
+            }
+        };
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&tmp, chain.dir().join(&name))?;
         let head = chain.append("anchor", json!({"manifest": name, "manifest_sha256": sha_hex(text.as_bytes()), "files": files, "changed": changed}), now)?;
         {
             let mut v = self.view.0.lock().unwrap();
@@ -378,7 +431,7 @@ impl Recorder {
         let _ = std::fs::write(dir.join(format!("{stem}.tsq")), &query);
         for url in &self.cfg.tsa {
             let label = tsa_label(url);
-            let outcome = post_query(url, &query).and_then(|reply| std::fs::write(dir.join(format!("{stem}.{label}.tsr")), reply).map_err(Into::into));
+            let outcome = post_query(url, &label, &query).and_then(|reply| std::fs::write(dir.join(format!("{stem}.{label}.tsr")), reply).map_err(Into::into));
             if let Err(e) = &outcome {
                 eprintln!("evidence: {e:#}");
             }
@@ -388,7 +441,10 @@ impl Recorder {
 }
 
 #[derive(Default)]
-pub struct Alerts(BTreeMap<String, (String, String)>);
+pub struct Alerts {
+    active: BTreeMap<String, (String, String)>,
+    seen: BTreeSet<String>,
+}
 
 impl Alerts {
     pub fn restore(chain: &Chain) -> Self {
@@ -399,21 +455,31 @@ impl Alerts {
                 Some("alert_raised") => {
                     active.insert(id, (d["title"].as_str().unwrap_or_default().to_string(), d["text"].as_str().unwrap_or_default().to_string()));
                 }
-                Some("alert_cleared") => {
+                Some("alert_cleared" | "alert_unknown_after_restart") => {
                     active.remove(&id);
                 }
                 _ => {}
             }
         }
-        Self(active)
+        Self { active, seen: BTreeSet::new() }
     }
 
-    pub fn diff(&mut self, current: &[Value]) -> Vec<(&'static str, Value)> {
+    pub fn diff(&mut self, current: &[Value], settled: bool) -> Vec<(&'static str, Value)> {
         let text = |a: &Value, k: &str| a[k].as_str().unwrap_or_default().to_string();
-        let now: BTreeMap<String, (String, String)> = current.iter().filter(|a| a["id"].is_string()).map(|a| (text(a, "id"), (text(a, "title"), text(a, "text")))).collect();
-        let cleared: Vec<_> = self.0.iter().filter(|(id, _)| !now.contains_key(*id)).map(|(id, (t, x))| ("alert_cleared", json!({"id": id, "title": t, "text": x}))).collect();
-        let raised: Vec<_> = now.iter().filter(|(id, _)| !self.0.contains_key(*id)).map(|(id, (t, x))| ("alert_raised", json!({"id": id, "title": t, "text": x}))).collect();
-        self.0 = now;
+        let mut now: BTreeMap<String, (String, String)> = current.iter().filter(|a| a["id"].is_string()).map(|a| (text(a, "id"), (text(a, "title"), text(a, "text")))).collect();
+        self.seen.extend(now.keys().cloned());
+        let gone: Vec<_> = self.active.iter().filter(|(id, _)| !now.contains_key(*id)).map(|(id, v)| (id.clone(), v.clone())).collect();
+        let mut cleared = Vec::new();
+        for (id, (t, x)) in gone {
+            if !settled {
+                now.insert(id, (t, x));
+            } else {
+                let event = if self.seen.contains(&id) { "alert_cleared" } else { "alert_unknown_after_restart" };
+                cleared.push((event, json!({"id": id, "title": t, "text": x})));
+            }
+        }
+        let raised: Vec<_> = now.iter().filter(|(id, _)| !self.active.contains_key(*id)).map(|(id, (t, x))| ("alert_raised", json!({"id": id, "title": t, "text": x}))).collect();
+        self.active = now;
         cleared.into_iter().chain(raised).collect()
     }
 }
@@ -429,17 +495,24 @@ pub fn spawn(state: AppState) {
     }
     let chain = Arc::new(Chain::new(cfg.dir_in(&state.config.data_dir).join("log.jsonl")));
     let recorder = Arc::new(Mutex::new(Recorder::new(&state.config, config_path(), state.evidence.clone())));
-    let (anchor_chain, interval) = (chain.clone(), Duration::from_secs(cfg.interval_min.max(1) * 60));
+    let (anchor_chain, interval, view) = (chain.clone(), Duration::from_secs(cfg.interval_min.max(1) * 60), state.evidence.clone());
+    let nh = &state.config.node_health;
+    let settle = Duration::from_secs_f64((nh.unreachable_min.max(nh.verify_min) + 1.0) * 60.0);
+    let started = std::time::Instant::now();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let (recorder, chain) = (recorder.clone(), anchor_chain.clone());
-            match tokio::task::spawn_blocking(move || recorder.lock().unwrap().run(&chain, Utc::now())).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => eprintln!("evidence: {e:#}"),
-                Err(e) => eprintln!("evidence: {e}"),
+            let outcome = tokio::task::spawn_blocking(move || recorder.lock().unwrap().run(&chain, Utc::now)).await;
+            match outcome {
+                Ok(Ok(_)) => view.set_error(None),
+                Ok(Err(e)) => {
+                    eprintln!("evidence: {e:#}");
+                    view.set_error(Some(format!("{e:#}")));
+                }
+                Err(e) => view.set_error(Some(e.to_string())),
             }
         }
     });
@@ -448,9 +521,10 @@ pub fn spawn(state: AppState) {
         let mut tick = tokio::time::interval(ALERT_POLL);
         loop {
             tick.tick().await;
-            for (event, details) in alerts.diff(&crate::node_health::alerts(&state)) {
+            for (event, details) in alerts.diff(&crate::node_health::alerts(&state), started.elapsed() >= settle) {
                 if let Err(e) = chain.append(event, details, Utc::now()) {
                     eprintln!("evidence: {e:#}");
+                    state.evidence.set_error(Some(format!("{e:#}")));
                 }
             }
         }

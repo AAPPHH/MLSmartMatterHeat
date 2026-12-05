@@ -69,7 +69,7 @@ fn anchor_hashes_prefixes_incrementally_and_logs_startup_and_config_changes() {
     let config = config_for(dir.path(), "");
     let chain = chain_in(dir.path());
     let mut rec = Recorder::new(&config, dir.path().join("heatd.toml"), Evidence::default());
-    let head = rec.run(&chain, t(1)).unwrap();
+    let head = rec.run(&chain, || t(1)).unwrap();
     let entries = chain.entries().unwrap();
     assert_eq!(entries.iter().map(|e| e["event"].as_str().unwrap()).collect::<Vec<_>>(), ["startup", "anchor"]);
     assert_eq!(entries[0]["details"]["rooms"]["küche"], "5,6");
@@ -80,16 +80,16 @@ fn anchor_hashes_prefixes_incrementally_and_logs_startup_and_config_changes() {
     assert!(manifest.contains("  6  config/heatd.toml\n"));
     assert_eq!(entries[1]["details"]["manifest_sha256"], sha_hex(manifest.as_bytes()));
     assert!(dir.path().join("evidence").join(format!("head-{:05}.hash", head.seq)).exists());
-    rec.run(&chain, t(2)).unwrap();
+    rec.run(&chain, || t(2)).unwrap();
     assert_eq!(chain.entries().unwrap().last().unwrap()["details"]["changed"], 0);
     std::fs::OpenOptions::new().append(true).open(raw.join("2026-12-05.arrows")).unwrap().write_all(b"ghi").unwrap();
     std::fs::write(dir.path().join("heatd.toml"), "a = 2\n").unwrap();
-    rec.run(&chain, t(3)).unwrap();
+    rec.run(&chain, || t(3)).unwrap();
     let events: Vec<_> = chain.entries().unwrap().iter().map(|e| e["event"].as_str().unwrap().to_string()).collect();
     assert_eq!(events, ["startup", "anchor", "anchor", "config_changed", "anchor"]);
     let mut restarted = Recorder::new(&config, dir.path().join("heatd.toml"), Evidence::default());
     std::fs::write(dir.path().join("heatd.toml"), "a = 3\n").unwrap();
-    restarted.run(&chain, t(4)).unwrap();
+    restarted.run(&chain, || t(4)).unwrap();
     let all = chain.entries().unwrap();
     assert_eq!(all[5]["event"], "startup");
     assert_eq!(all[6]["event"], "config_changed");
@@ -102,15 +102,15 @@ fn alert_diff_raises_and_clears_once_and_survives_restart() {
     let chain = chain_in(dir.path());
     let a = json!({"id": "x@1", "title": "T", "text": "Thermostat „E1“"});
     let mut alerts = Alerts::default();
-    let first = alerts.diff(&[a.clone()]);
+    let first = alerts.diff(&[a.clone()], true);
     assert_eq!(first.iter().map(|e| e.0).collect::<Vec<_>>(), ["alert_raised"]);
-    assert!(alerts.diff(&[a.clone()]).is_empty());
+    assert!(alerts.diff(&[a.clone()], true).is_empty());
     for (event, details) in first {
         chain.append(event, details, t(1)).unwrap();
     }
     let mut again = Alerts::restore(&chain);
-    assert!(again.diff(&[a]).is_empty());
-    let cleared = again.diff(&[]);
+    assert!(again.diff(&[a.clone()], true).is_empty());
+    let cleared = again.diff(&[], true);
     assert_eq!((cleared[0].0, cleared[0].1["text"].as_str()), ("alert_cleared", Some("Thermostat „E1“")));
 }
 
@@ -136,10 +136,66 @@ fn stamp_stores_reply_from_tsa_and_records_failure() {
     let view = Evidence::default();
     let config = config_for(dir.path(), &format!("'{url}', 'http://localhost:1/x'"));
     let mut rec = Recorder::new(&config, dir.path().join("heatd.toml"), view.clone());
-    let head = rec.run(&chain_in(dir.path()), t(1)).unwrap();
+    let head = rec.run(&chain_in(dir.path()), || t(1)).unwrap();
     server.join().unwrap();
     let ev = dir.path().join("evidence");
     assert!(ev.join(format!("head-{:05}.127.0.0.1.tsr", head.seq)).exists() && ev.join(format!("head-{:05}.tsq", head.seq)).exists());
     let state = view.view();
     assert_eq!((state["last_seq"].as_u64(), state["tsa_ok"]["127.0.0.1"].as_bool(), state["tsa_ok"]["localhost"].as_bool()), (Some(head.seq), Some(true), Some(false)));
+}
+
+#[test]
+fn restart_does_not_clear_alerts_before_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = chain_in(dir.path());
+    let a = json!({"id": "valve_not_adapted:5@1", "title": "T", "text": "Ad"});
+    for (event, details) in Alerts::default().diff(&[a.clone()], true) {
+        chain.append(event, details, t(1)).unwrap();
+    }
+    let mut restarted = Alerts::restore(&chain);
+    assert!(restarted.diff(&[], false).is_empty());
+    assert!(restarted.diff(&[a.clone()], true).is_empty());
+    assert_eq!(restarted.diff(&[], true)[0].0, "alert_cleared");
+    let mut after = Alerts::restore(&chain);
+    assert!(after.diff(&[], false).is_empty());
+    let unknown = after.diff(&[], true);
+    assert_eq!(unknown[0].0, "alert_unknown_after_restart");
+    chain.append(unknown[0].0, unknown[0].1.clone(), t(2)).unwrap();
+    assert!(Alerts::restore(&chain).diff(&[], true).is_empty());
+}
+
+#[test]
+fn torn_last_line_is_quarantined_and_chain_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = chain_in(dir.path());
+    chain.append("a", json!({}), t(1)).unwrap();
+    let path = dir.path().join("evidence/log.jsonl");
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"seq\":1,\"rec").unwrap();
+    assert_eq!(chain.entries().unwrap().len(), 1);
+    let head = chain.append("b", json!({}), t(2)).unwrap();
+    assert_eq!(head.seq, 2);
+    let events: Vec<_> = chain.entries().unwrap().iter().map(|e| e["event"].as_str().unwrap().to_string()).collect();
+    assert_eq!(events, ["a", "chain_recovered", "b"]);
+    assert_eq!(chain.verify().unwrap(), 3);
+    assert!(std::fs::read_dir(dir.path().join("evidence")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("log.jsonl.torn-")));
+}
+
+#[test]
+fn manifest_names_do_not_collide_and_files_counts_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("heatd.toml"), "a = 1\n").unwrap();
+    let config = config_for(dir.path(), "");
+    let chain = chain_in(dir.path());
+    let mut rec = Recorder::new(&config, dir.path().join("heatd.toml"), Evidence::default());
+    rec.run(&chain, || t(1)).unwrap();
+    rec.run(&chain, || t(1)).unwrap();
+    let names: Vec<_> = chain.entries().unwrap().iter().filter(|e| e["event"] == "anchor").map(|e| e["details"]["manifest"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert!(names.iter().all(|n| dir.path().join("evidence").join(n).exists()));
+}
+
+#[test]
+fn tsa_label_drops_credentials() {
+    assert_eq!(tsa_label("https://user:secret@tsa.example.org:8443/tsr"), "tsa.example.org");
 }
