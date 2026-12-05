@@ -71,6 +71,7 @@ fn env(url: &str, token_file: Option<&str>, started_us: i64) -> Env {
     mock.add_node(6, 19.0, 19.0);
     let dog = BrWatchdog::new(&config);
     let state = AppState {
+        evidence: Default::default(),
         watchmatch: crate::watchmatch::WatchMatch::new(&config.watchmatch, sink.clone(), status.clone()),
         storage: Arc::new(Storage::open(&config.db_path).unwrap()),
         sink,

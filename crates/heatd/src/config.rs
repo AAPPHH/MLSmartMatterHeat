@@ -685,6 +685,7 @@ pub struct Config {
     pub node_health: crate::node_health::NodeHealthSection,
     pub devices: Vec<crate::devices::DeviceConfig>,
     pub assistant: crate::assistant::AssistantSection,
+    pub evidence: crate::evidence::EvidenceSection,
 }
 
 impl Default for Config {
@@ -739,6 +740,7 @@ impl Default for Config {
             node_health: Default::default(),
             devices: Vec::new(),
             assistant: Default::default(),
+            evidence: Default::default(),
         }
     }
 }

@@ -57,6 +57,7 @@ async fn phase1_acceptance_simulated_day() {
     let config = Arc::new(config);
     let status = crate::status::Status::new(midnight());
     let state = AppState {
+        evidence: Default::default(),
         watchmatch: crate::watchmatch::WatchMatch::new(&config.watchmatch, sink.clone(), status.clone()),
         config: config.clone(),
         storage: Arc::new(crate::storage::Storage::open(&config.db_path).unwrap()),

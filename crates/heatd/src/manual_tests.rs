@@ -35,6 +35,7 @@ pub(crate) fn env_with(head: &str) -> Env {
     mock.add_node(5, 19.0, 19.0);
     mock.add_node(6, 19.0, 19.0);
     let state = AppState {
+        evidence: Default::default(),
         watchmatch: crate::watchmatch::WatchMatch::new(&config.watchmatch, sink.clone(), status.clone()),
         storage: Arc::new(Storage::open(&config.db_path).unwrap()),
         sink,

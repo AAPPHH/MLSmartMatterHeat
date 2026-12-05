@@ -47,6 +47,7 @@ pub struct AppState {
     pub devices: crate::devices::Devices,
     pub plans: crate::plan::Plans,
     pub assistant: crate::assistant::Assistant,
+    pub evidence: crate::evidence::Evidence,
 }
 
 impl AppState {
@@ -1046,7 +1047,7 @@ async fn api_state(State(state): State<AppState>) -> ApiResult {
             json!({"name": room.name, "window_open": open.contains(&room.name), "window": windows.view(&room.name, now_ms()), "boost": state.boost.view(&room.name), "room_model": state.room_model.view(&room.name), "manual": room.nodes.iter().find_map(|n| commands.hold(*n)).map(|h| h.view()), "raise_budget": commands.budget.view(room, now, state.config.raise_budget_per_hour), "plans": plan::active_in(&plans, &room.name, local).iter().map(|p| p.view()).collect::<Vec<_>>(), "nodes": nodes})
         })
         .collect();
-    Ok(Json(json!({"alerts": crate::node_health::alerts(&state), "phone": phone, "presence": presence, "rooms": rooms, "devices": devices_view(&state)?, "supply": windows.supply_view(&state.config, now_ms()), "failsafe": state.failsafe.view(), "matter_devices": state.devices.view(crate::lake::now_us()), "boost": state.boost.summary(), "comfort": comfort_view(&state), "experiment": commands.messfahrt.view(now_ms()), "br_watchdog": state.status.br_view(crate::lake::now_us())})))
+    Ok(Json(json!({"alerts": crate::node_health::alerts(&state), "phone": phone, "presence": presence, "rooms": rooms, "devices": devices_view(&state)?, "supply": windows.supply_view(&state.config, now_ms()), "failsafe": state.failsafe.view(), "matter_devices": state.devices.view(crate::lake::now_us()), "boost": state.boost.summary(), "comfort": comfort_view(&state), "experiment": commands.messfahrt.view(now_ms()), "br_watchdog": state.status.br_view(crate::lake::now_us()), "evidence": state.evidence.view()})))
 }
 
 fn phone_presence_view(state: &AppState, now: i64) -> (Value, Value) {
@@ -1479,6 +1480,7 @@ mod tests {
         let sink = crate::lake::Sink::open(crate::lake::LakeConfig::new(dir.path().join("lake"))).unwrap();
         let status = crate::status::Status::new(crate::lake::now_us());
         let state = AppState {
+        evidence: Default::default(),
             watchmatch: WatchMatch::new(&config.watchmatch, sink.clone(), status.clone()),
             storage: Arc::new(Storage::open(&config.db_path).unwrap()),
             sink: sink.clone(),

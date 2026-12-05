@@ -16,6 +16,9 @@ mod experiment;
 #[cfg(test)]
 mod experiment_tests;
 mod explore;
+mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 mod failsafe;
 mod context;
 mod dynamics;
@@ -279,6 +282,7 @@ async fn serve(config: Config) -> Result<()> {
     let windows = Arc::new(std::sync::Mutex::new(windows));
     window_model::spawn_reload(windows.clone(), config.window.model_dir.clone(), Duration::from_secs_f64(config.window.reload_min.max(0.1) * 60.0));
     let state = http::AppState {
+        evidence: Default::default(),
         watchmatch,
         boost: boost.clone(),
         room_model,
@@ -327,6 +331,7 @@ async fn serve(config: Config) -> Result<()> {
         br_watchdog::spawn(state.clone());
     }
     node_health::spawn(state.clone());
+    evidence::spawn(state.clone());
     phone::spawn(state.clone());
     capture::spawn(state.clone(), capture::Timing::default());
     devices::spawn(state.clone(), devices::LoopTiming::default());

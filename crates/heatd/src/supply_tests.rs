@@ -24,6 +24,7 @@ fn env(extra: &str) -> Env {
     let mock = Arc::new(MockController::new(1));
     mock.add_node(5, 19.0, 19.0);
     let state = AppState {
+        evidence: Default::default(),
         watchmatch: crate::watchmatch::WatchMatch::new(&config.watchmatch, sink.clone(), status.clone()),
         storage: Arc::new(Storage::open(&config.db_path).unwrap()),
         sink,

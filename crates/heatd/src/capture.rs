@@ -453,6 +453,7 @@ resubscribe_gap_s = 3600
         let sink = lake::Sink::open(lake::LakeConfig::new(dir.join("lake"))).unwrap();
         let status = crate::status::Status::new(lake::now_us());
         AppState {
+        evidence: Default::default(),
             watchmatch: crate::watchmatch::WatchMatch::new(&config.watchmatch, sink.clone(), status.clone()),
             storage: Arc::new(Storage::open(dir.join("state.duckdb").to_str().unwrap()).unwrap()),
             sink,

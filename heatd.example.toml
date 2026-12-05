@@ -337,3 +337,9 @@ enabled = true
 model_dir = "/models/room_model"
 raise_cost_min = 15.0
 cold_cost_min = 1.0
+
+[evidence]
+enabled = true
+interval_min = 60
+tsa = ["https://freetsa.org/tsr", "http://timestamp.digicert.com"]
+dir = ""
