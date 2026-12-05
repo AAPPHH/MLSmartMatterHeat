@@ -24,7 +24,9 @@ Beim Start und danach stuendlich (`[evidence] interval_min`) erstellt der Dienst
 2. **Kettenglied**: Ein Eintrag `anchor` mit der Pruefsumme des Manifests wird an die Hash-Kette angehaengt.
 3. **Externer Zeitstempel**: Der Hash des neuen Kettenkopfs wird bei den konfigurierten Zeitstempeldiensten (TSA) nach RFC 3161 gestempelt. Gespeichert werden `head-NNNNN.hash` (Kettenhash, hex), `head-NNNNN.tsq` (die Anfrage) und `head-NNNNN.<TSA-Name>.tsr` (die signierte Antwort). Die Nummer entspricht der Eintragsnummer `seq`.
 
-Der Zeitstempelvorgang laeuft im Hintergrund. Ein Ausfall eines Dienstes wird protokolliert und beim naechsten Intervall mit dem dann neuen Kettenkopf nachgeholt; die Steuerung der Heizung wird nie blockiert. Der aktuelle Stand ist ueber `/api/state` unter `evidence` einsehbar (`last_anchor_utc`, `last_seq`, `tsa_ok`).
+Der Zeitstempelvorgang laeuft im Hintergrund. Ein Ausfall eines Dienstes wird protokolliert und beim naechsten Intervall mit dem dann neuen Kettenkopf nachgeholt; die Steuerung der Heizung wird nie blockiert. Der aktuelle Stand ist ueber `/api/state` unter `evidence` einsehbar (`last_anchor_utc`, `last_seq`, `tsa_ok`, `last_error`). Der Zeitpunkt `recorded_utc` wird erst genommen, nachdem das Manifest berechnet wurde. Manifestdateien werden nie ueberschrieben (bei gleicher Sekunde erhaelt der Name ein Suffix). `files` im Anker-Eintrag entspricht der Zeilenzahl des Manifests; die Pruefung vergleicht beides.
+
+Schreibzugriffe auf `log.jsonl` (heatd und das manuelle Werkzeug `evlog.py`) sind ueber eine Dateisperre auf `log.lock` im selben Verzeichnis serialisiert (`File::lock` in heatd, `fcntl.flock` in `evlog.py`). Bleibt nach einem Absturz eine unvollstaendige letzte Zeile zurueck, verschiebt heatd diese unveraendert nach `log.jsonl.torn-<sha256-Anfang>`, kuerzt die Kette auf den letzten vollstaendigen Eintrag und schreibt einen Eintrag `chain_recovered` (Pruefsumme und Laenge des Fragments).
 
 ## 4. Format der Hash-Kette
 
@@ -34,7 +36,7 @@ Datei `<evidence>/log.jsonl`, eine JSON-Zeile je Eintrag:
 |---|---|
 | `seq` | fortlaufende Nummer ab 0 |
 | `recorded_utc` | UTC, Sekunden, Format `YYYY-MM-DDTHH:MM:SS+00:00` |
-| `event` | Ereignisart (`startup`, `config_changed`, `anchor`, `alert_raised`, `alert_cleared`, manuelle Ereignisse) |
+| `event` | Ereignisart (`startup`, `config_changed`, `anchor`, `alert_raised`, `alert_cleared`, `alert_unknown_after_restart`, `chain_recovered`, manuelle Ereignisse, `snapshot` im Altformat) |
 | `details` | Objekt mit Einzelheiten, ohne Gleitkommazahlen (nur Zeichenketten, ganze Zahlen, Wahrheitswerte, Objekte, Listen) |
 | `prev` | `hash` des vorigen Eintrags; bei `seq` 0 64 Nullen |
 | `hash` | SHA-256 (hex, Kleinbuchstaben) der kanonischen Darstellung aller Felder ausser `hash` |
@@ -57,8 +59,9 @@ Die lokale Uhr (`recorded_utc`) wird per NTP synchronisiert; heatd protokolliert
 ## 6. Was das Verfahren belegt
 
 - **Existenz und Integritaet seit T**: Ein gueltiger Zeitstempel auf Kettenkopf `seq = n` belegt, dass alle Eintraege `0..n` und damit (ueber die Manifest-Pruefsummen) die Rohdaten-Praefixe zum Zeitpunkt `genTime` in genau dieser Form vorlagen.
-- **Luecken sind sichtbar**: Fehlende stuendliche Anker, fehlende Zeitstempel oder Spruenge der `seq`-Nummern fallen bei der Pruefung auf. Nach einem Neustart wird ein `startup`-Eintrag geschrieben.
-- **Aenderung der Einstellungen** wird als `config_changed` festgehalten.
+- **Luecken sind sichtbar**: Anker-Abstaende groesser als das 1,5-fache des Intervalls werden als Warnung gemeldet (mit Hinweis, ob dazwischen ein `startup` dokumentiert ist), Anker ohne gueltigen und ohne spaeter abdeckenden Zeitstempel als Fehler, Spruenge oder Doppelungen der `seq`-Nummern als Kettenbruch. Nach einem Neustart wird ein `startup`-Eintrag geschrieben.
+- **Aenderung der Einstellungen** wird als `config_changed` festgehalten; die Pruefung verlangt fuer jede geaenderte Konfigurationspruefsumme einen passenden `config_changed`- oder `startup`-Eintrag vor dem betreffenden Anker, sonst Fehler.
+- **Alarme**: `alert_raised` und `alert_cleared` werden nur aus dem laufenden Zustand abgeleitet. Nach einem Neustart werden Alarme erst nach einer Beruhigungszeit (laengerer Wert aus `unreachable_min` und `verify_min`, plus eine Minute) als aufgehoben eingetragen; ein Alarm, der in diesem Prozess nie gesehen wurde, wird als `alert_unknown_after_restart` statt als `alert_cleared` eingetragen, weil ein Neustart den Zustand nicht belegt.
 
 ## 7. Grenzen
 
@@ -73,24 +76,31 @@ Die lokale Uhr (`recorded_utc`) wird per NTP synchronisiert; heatd protokolliert
 Benoetigt: Python 3.10 oder neuer und die OpenSSL-Kommandozeile. Kopieren Sie das Beweisverzeichnis (`evidence/`), die Rohdaten (`raw/`) und die Konfigurationsdatei auf den Pruefrechner.
 
 ```
-python tools/evidence_verify.py <evidence-Verzeichnis> <Datenwurzel> --config <heatd.toml> \
-  --cafile <CA-Bundle> --untrusted <Zwischenzertifikate>
+python tools/evidence_verify.py <evidence-Verzeichnis> <Datenverzeichnis> --config <heatd.toml> \
+  --cafile <freetsa-cacert.pem> --cafile <CA-Bundle> --untrusted <tsa.crt> --at-gentime
 ```
+
+`<Datenverzeichnis>` ist das Verzeichnis, das `raw/` enthaelt. Weitere Optionen: `--snapshot-root` (Wurzel fuer die Pfade von Altformat-Manifesten, Standard: das uebergeordnete Verzeichnis des Datenverzeichnisses), `--interval-min` (erwartetes Ankerintervall, Standard 60), `--no-stamps`.
 
 - **freetsa.org**: `https://freetsa.org/files/cacert.pem` als `--cafile`, `https://freetsa.org/files/tsa.crt` als `--untrusted`.
 - **DigiCert**: das Zertifikatsbuendel des Betriebssystems (z. B. `/etc/ssl/certs/ca-certificates.crt`) als `--cafile`.
-- Die Optionen duerfen mehrfach angegeben werden. Zertifikate muessen aus einer vom Pruefer selbst gewaehlten, unabhaengigen Quelle stammen.
+- `--cafile` und `--untrusted` duerfen mehrfach angegeben werden. Das Skript fasst alle `--cafile`-Dateien zu einer temporaeren Datei zusammen und uebergibt sie OpenSSL als ein einziges `-CAfile` (OpenSSL wertet sonst nur die letzte Angabe aus); ebenso fuer `--untrusted`. Zertifikate muessen aus einer vom Pruefer selbst gewaehlten, unabhaengigen Quelle stammen.
+- `--at-gentime` prueft jeden Zeitstempel zu dessen eigener `genTime` (`openssl ts -verify -attime`). Ohne diese Option wird gegen die aktuelle Zeit geprueft, und die Pruefung scheitert, sobald ein Zertifikat des Zeitstempeldienstes abgelaufen ist, obwohl der Stempel zum Stempelzeitpunkt gueltig war. Fuer langfristige Beweisfuehrung ist `--at-gentime` zu verwenden; die Zertifikatskette muss dann zum Stempelzeitpunkt gueltig gewesen sein.
 
 Das Skript prueft:
 
 1. die Hash-Kette (Nummerierung, `prev`, `hash` je Eintrag),
-2. fuer jedes in einem `anchor`-Eintrag genannte Manifest die Manifest-Pruefsumme und fuer jede aufgefuehrte Datei, ob die ersten L Bytes noch dieselbe Pruefsumme haben (fehlende, veraenderte und verkuerzte Dateien werden einzeln gemeldet),
-3. jede `.tsr`-Datei mit `openssl ts -verify -digest <Kettenhash>` und gibt `genTime` aus.
+2. fuer jedes in einem `anchor`-Eintrag genannte Manifest die Manifest-Pruefsumme, die Zeilenzahl gegen `files` und fuer jede aufgefuehrte Datei, ob die ersten L Bytes noch dieselbe Pruefsumme haben (fehlende, veraenderte und verkuerzte Dateien werden einzeln gemeldet). Jede Datei wird dabei nur einmal gelesen, auch wenn sie in vielen Manifesten vorkommt,
+3. die Konfigurationsdatei: Weicht sie von einem frueheren Manifest ab, gibt es eine Information je Manifest; jede Aenderung der Pruefsumme zwischen aufeinanderfolgenden Ankern muss durch `config_changed` oder `startup` in der Kette belegt sein, sonst Fehler,
+4. Anker-Abstaende (Warnung ab dem 1,5-fachen des Intervalls) und dass jeder Anker einen gueltigen eigenen oder spaeteren Zeitstempel hat,
+5. jede `.tsr`-Datei mit `openssl ts -verify` gegen die Anfragedatei `head-NNNNN.tsq` (dadurch wird auch die Nonce geprueft; die Anfragedatei muss den Kettenhash enthalten), ersatzweise gegen `-digest <Kettenhash>`, und gibt `genTime` aus. Weicht `genTime` um mehr als 5 Minuten von `recorded_utc` ab, wird gewarnt (falsch gestellte lokale Uhr).
 
-Die Ausgabe ist eine deutsche Zusammenfassung. Der Rueckgabewert ist 0 nur bei vollstaendigem Erfolg, sonst ungleich 0. Aenderungen der Konfigurationsdatei werden als Hinweis ausgegeben, sofern ein passender `config_changed`-Eintrag in der Kette dokumentiert ist.
+**Altformat `snapshot`**: Vor der automatischen Verankerung wurde die Kette von Hand mit Eintraegen vom Typ `snapshot` begonnen. Deren Manifest hat zwei Felder je Zeile (`<sha256>  <Pfad>`), die Pfade gelten relativ zur Wurzel des Quellbaums (z. B. `data/raw/...`) und die Pruefsumme umfasst die gesamte Datei zum damaligen Zeitpunkt; eine Laenge wurde nicht festgehalten. Das Skript prueft solche Eintraege gegen `--snapshot-root`. Fehlende Dateien sind ein Fehler. Eine Rohdatei (`.arrows`) mit anderer Pruefsumme wird als "gewachsen oder veraendert, nur Existenz belegt" gemeldet, weil ohne gespeicherte Laenge nicht zwischen Anwachsen und Veraenderung unterschieden werden kann; die Existenz der Datei zum Zeitpunkt des Zeitstempels ist belegt, der damalige Inhalt nur, solange die Datei unveraendert ist. Fuer neue Anker gilt diese Einschraenkung nicht.
+
+Die Ausgabe ist eine deutsche Zusammenfassung. Der Rueckgabewert ist 0 nur bei vollstaendigem Erfolg, sonst ungleich 0 (Warnungen und Informationen aendern ihn nicht).
 
 ## 9. Empfehlungen
 
-- Zusaetzlich einen **qualifizierten eIDAS-Zeitstempeldienst** in `[evidence] tsa` eintragen (URL und Zugangsdaten des gewaehlten Vertrauensdiensteanbieters), damit die gesetzliche Vermutung der Richtigkeit von Datum und Uhrzeit greift.
+- Zusaetzlich einen **qualifizierten eIDAS-Zeitstempeldienst** in `[evidence] tsa` eintragen (URL des gewaehlten Vertrauensdiensteanbieters; Dienste mit Zugangsdaten werden derzeit nicht unterstuetzt, Benutzerinformationen in der URL werden aus Dateinamen und Protokollen entfernt, aber nicht zur Anmeldung verwendet), damit die gesetzliche Vermutung der Richtigkeit von Datum und Uhrzeit greift.
 - Das Beweisverzeichnis und die Rohdaten regelmaessig an einen **anderen Ort** kopieren (Offsite-Kopie, schreibgeschuetztes Medium) und die Kopie ebenfalls mit dem Skript pruefen.
 - Anzeigen von Geraeten (Fotos) und Schriftverkehr datiert aufbewahren und die Dateien mit ihren SHA-256-Werten als Ereignis in die Kette eintragen.
