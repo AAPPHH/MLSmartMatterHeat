@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from heattrain.trvair import CONFIG, Ridge, Truth, abs_humidity, dedupe, drop_signal, ema, rebound_close, stall_close, shift
+from heattrain.trvair import CONFIG, MIN_MS, Drop1k, Ridge, Truth, abs_humidity, dedupe, drop_signal, ema, rebound_close, stall_close, shift
 
 
 def series(values, step=5):
@@ -72,3 +72,55 @@ def test_pooled_burst_bias_is_the_weighted_mean_of_absolute_group_biases():
     t = Estimator(CONFIG).score(s, est, np.ones(8, bool), ["room"])
     m = t[(t.model == "m") & (t.group == "all")].iloc[0]
     assert abs(m.abs_bias_burst_k - 1.0) < 1e-9 and abs(m.bias_burst) < 1e-9
+
+
+def drop1k_run(room, samples, minutes, out=5.0, prefill=30):
+    d = Drop1k(CONFIG, room)
+    for m in range(prefill):
+        d.push(m * MIN_MS, 20.0)
+    events = []
+    for m in range(prefill, prefill + minutes + 1):
+        v = samples.get(m - prefill)
+        if v is not None:
+            d.push(m * MIN_MS, v)
+        e = d.step(m * MIN_MS, out)
+        if e:
+            events.append((m - prefill, e["state"]))
+    return events
+
+
+def test_drop1k_opens_on_a_1_44_kelvin_drop_and_ignores_a_0_8_kelvin_one():
+    ramp = lambda total: {k: 20.0 - total * k / 12 for k in range(1, 13)}
+    assert [e[1] for e in drop1k_run("wohnzimmer", ramp(1.44), 12)] == ["open"]
+    assert drop1k_run("wohnzimmer", ramp(0.8), 12) == []
+
+
+def test_drop1k_threshold_includes_the_outdoor_decay_term():
+    ramp = lambda total: {k: 20.0 - total * k / 10 for k in range(1, 11)}
+    assert (len(drop1k_run("wohnzimmer", ramp(1.10), 10)), len(drop1k_run("wohnzimmer", ramp(1.20), 10))) == (0, 1)
+
+
+def test_drop1k_opens_on_sparse_samples_whose_pre_drop_level_is_outside_the_lookback():
+    ev = drop1k_run("wohnzimmer", {12: 19.5, 18: 19.0, 24: 18.8}, 24)
+    assert ev == [(24, "open")]
+
+
+def test_drop1k_skips_when_the_outdoor_temperature_is_missing_and_when_the_last_sample_is_stale():
+    ramp = {k: 20.0 - 0.12 * k for k in range(1, 13)}
+    assert drop1k_run("wohnzimmer", ramp, 12, out=float("nan")) == []
+    assert drop1k_run("wohnzimmer", {1: 18.0}, 12) == [(1, "open")]
+    assert drop1k_run("wohnzimmer", {1: 18.0}, 12, prefill=0) == []
+
+
+def test_drop1k_closes_after_the_per_room_duration_and_respects_the_refractory_period():
+    ramp = {k: 20.0 - 0.12 * k for k in range(1, 13)}
+    ramp.update({k: 18.56 for k in range(13, 61)})
+    got = {r: drop1k_run(r, ramp, 60) for r in ("kueche", "wohnzimmer", "schlafzimmer")}
+    open_at = got["kueche"][0][0]
+    assert [e[1] for e in got["kueche"]] == ["open", "close"] and got["kueche"][1][0] - open_at == 12
+    assert got["wohnzimmer"][1][0] - open_at == 20
+    assert got["schlafzimmer"][1][0] - open_at == 30
+    again = {k: 20.0 - 0.12 * k for k in range(1, 13)}
+    again.update({k: 18.56 for k in range(13, 25)})
+    again.update({25 + k: 18.56 - 0.12 * (k + 1) for k in range(12)})
+    assert [e[1] for e in drop1k_run("kueche", again, 60)].count("open") == 1

@@ -1,5 +1,8 @@
+import bisect
 import glob
 import json
+import math
+import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -34,6 +37,7 @@ CONFIG = {
     "label": {"pre_min": 20, "post_min": 20, "drop_k": 0.5, "co2_outdoor": 420.0, "co2_drop": 150.0, "co2_frac": 0.25, "ah_drop": 1.5, "null_samples": 4000, "null_seed": 0, "null_exclude_min": 60},
     "rule": {"win_min": 20, "decay_per_h_k": 0.03, "grid_drop": [0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5], "refractory_min": 60, "match_min": [-15, 10], "truth_gap_min": 60},
     "close": {"max_min": 90, "min_min": 10, "grid_rebound": [0.05, 0.1, 0.15, 0.2, 0.3, 0.5], "grid_stall": [5, 10, 15, 20, 30], "truth_rebound": 0.1, "timeout_min": 20, "grid_timeout": [5, 10, 15, 20, 30, 45, 60], "reopen_gap_min": 60},
+    "drop1k": {"drop_k": 1.0, "lookback_min": 20.0, "carry_min": 90.0, "decay_per_h_k": 0.03, "refractory_min": 60.0, "fresh_min": 5.0, "close_default_min": 20.0, "close_min": {"kueche": 12.0, "schlafzimmer": 30.0}, "weather_max_age_min": 180.0, "temp_valid": [0.0, 45.0], "timeout_grid": [5, 10, 15, 20, 25, 30, 35, 40, 45], "min_episodes": 10, "keep_cost_ratio": 1.1, "keep_dist_min": 5.0, "criteria": {"precision_min": 0.70, "parity_precision": 0.05}},
     "wohn": {"from": "2026-12-06T05:00", "to": "2026-12-06T09:30"},
 }
 
@@ -457,6 +461,76 @@ class Truth:
         return rebound_close(d, t0, c["truth_rebound"], c["min_min"], c["max_min"])
 
 
+def to_ms(index):
+    idx = pd.DatetimeIndex(index)
+    idx = idx.tz_localize("UTC") if idx.tz is None else idx
+    return ((idx - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(milliseconds=1)).astype(np.int64).values
+
+
+def from_ms(x):
+    return pd.Timestamp(int(x), unit="ms", tz="UTC")
+
+
+MIN_MS = 60_000
+
+
+def mins(m):
+    return int(m * MIN_MS)
+
+
+class Drop1k:
+    def __init__(self, cfg, room):
+        self.cfg = cfg["drop1k"]
+        self.room = room
+        self.ts, self.v = [], []
+        self.floor = -(1 << 62)
+        self.since = None
+        self.last_open = None
+
+    def close_after(self):
+        return self.cfg["close_min"].get(self.room, self.cfg["close_default_min"])
+
+    def push(self, ts, value):
+        self.ts.append(ts)
+        self.v.append(value)
+
+    def reset(self, ts):
+        self.ts, self.v = [], []
+        self.floor = ts - 1
+
+    def at(self, ms, max_age):
+        i = bisect.bisect_right(self.ts, ms) - 1
+        return (self.ts[i], self.v[i]) if i >= 0 and self.ts[i] > self.floor and ms - self.ts[i] <= max_age else None
+
+    def within(self, start, now, max_age):
+        base = self.at(start, max_age)
+        lo, hi = bisect.bisect_left(self.ts, start), bisect.bisect_right(self.ts, now)
+        real = ([base] if base else []) + list(zip(self.ts[lo:hi], self.v[lo:hi]))
+        cut = next((i for i in range(len(real) - 1, 0, -1) if real[i][0] - real[i - 1][0] > max_age), 0)
+        return [x[1] for x in real[cut:]]
+
+    def step(self, now, out):
+        c = self.cfg
+        if not math.isfinite(out):
+            return None
+        if self.since is not None:
+            if now - self.since >= mins(self.close_after()):
+                opened, self.since = self.since, None
+                return {"state": "close", "ts": now, "open_minutes": (now - opened) / MIN_MS}
+            return None
+        if self.last_open is not None and now - self.last_open <= mins(c["refractory_min"]):
+            return None
+        recent = self.within(now - mins(c["lookback_min"]), now, mins(c["carry_min"]))
+        if not recent or self.at(now, mins(c["fresh_min"])) is None:
+            return None
+        top = max(recent)
+        drop = top - recent[-1] - c["decay_per_h_k"] * max(top - out, 0.0) * c["lookback_min"] / 60.0
+        if drop >= c["drop_k"]:
+            self.since = self.last_open = now
+            return {"state": "open", "ts": now, "drop_k": drop}
+        return None
+
+
 def f1(tp, fp, fn):
     return 2 * tp / max(2 * tp + fp + fn, 1)
 
@@ -748,6 +822,187 @@ class Study:
         return s, d[d.index.minute % 30 == 0].round(2)
 
 
+class Drop1kStudy:
+    def __init__(self, st):
+        self.st, self.cfg = st, st.cfg
+        self.d = st.cfg["drop1k"]
+        a = st.lake.attrs()
+        a = a[a.attribute == 0]
+        v = np.where(a.v_i64.notna(), a.v_i64, a.v_f64) / 100.0
+        lo, hi = self.d["temp_valid"]
+        a = a.assign(v=v)
+        a = a[(a.v >= lo) & (a.v <= hi) & a.node.isin(list(st.cfg["map_before"].values()))]
+        self.raw = a
+        self.data_end = a.ts.max()
+        w = st.lake.weather()
+        self.wx_ts, self.wx_v = to_ms(w.index), w.values.astype(float)
+        self.swaps = to_ms(pd.DatetimeIndex(st.plant.swaps))
+
+    def outdoor(self, now):
+        i = bisect.bisect_right(self.wx_ts, now) - 1
+        return float(self.wx_v[i]) if i >= 0 and now - self.wx_ts[i] <= mins(self.d["weather_max_age_min"]) else float("nan")
+
+    def room_samples(self, room):
+        out = []
+        for head, g in self.raw.groupby("node"):
+            ts = pd.DatetimeIndex(g.ts)
+            m = self.st.plant.rooms_for(int(head), ts) == room
+            out += list(zip(to_ms(ts[m]), g.v.values[m]))
+        return sorted(out)
+
+    def replay(self, room, t0, t1):
+        det = Drop1k(self.cfg, room)
+        items = sorted([(x, 0, None) for x in self.swaps] + [(t, 1, v) for t, v in self.room_samples(room)], key=lambda z: (z[0], z[1]))
+        k, events = 0, []
+        for now in range(t0, t1 + 1, MIN_MS):
+            while k < len(items) and items[k][0] <= now:
+                if items[k][1] == 0:
+                    det.reset(items[k][0])
+                else:
+                    det.push(items[k][0], items[k][2])
+                k += 1
+            e = det.step(now, self.outdoor(now))
+            if e:
+                events.append(e)
+        return events
+
+    def alarms(self, t0, t1):
+        res = {}
+        for room in self.st.sensor_rooms:
+            ev = self.replay(room, to_ms([t0])[0], to_ms([t1])[0])
+            res[room] = ev
+        return res
+
+    def own_cov(self, room, index):
+        step = self.cfg["step_min"]
+        t = self.st.truth.g[room].temp.resample(f"{step}min", label="right", closed="right").mean().reindex(index)
+        return t.notna() & ~self.st.plant.dropped(index)
+
+    def tally(self, rooms_alarms, cov, index):
+        rows, tot = {}, {"n": 0, "tp": 0, "ep": 0, "det": 0}
+        days = 0.0
+        for room in self.st.sensor_rooms:
+            eps = self.st.truth.episodes(self.st.truth.flags(room, index) & cov[room])
+            c = {"n": 0, "tp": 0, "ep": 0, "det": 0}
+            for d in self.st.counts(room, rooms_alarms[room], eps, cov[room]).values():
+                for key in c:
+                    c[key] += d[key]
+            d_ = float(cov[room].sum() * self.cfg["step_min"] / 1440.0)
+            rows[room] = {**c, "days": d_}
+            for key in tot:
+                tot[key] += c[key]
+            days += d_
+        rows["pooled"] = {**tot, "days": days}
+        return pd.DataFrame([{"room": r, **v, "precision": v["tp"] / max(v["n"], 1), "recall": v["det"] / max(v["ep"], 1), "alarms_per_day": v["n"] / max(v["days"], 1e-9)} for r, v in rows.items()])
+
+    def durations(self, ev, cov):
+        rows = []
+        step = self.cfg["step_min"]
+        m = self.cfg["rule"]["match_min"]
+        for room in self.st.sensor_rooms:
+            eps = self.st.truth.episodes(self.st.truth.flags(room, self.st.full_index) & cov[room])
+            for e in ev[room]:
+                if e["state"] != "open":
+                    continue
+                t = from_ms(e["ts"])
+                t5 = t.ceil(f"{step}min")
+                if not cov[room].get(t5, False) or not any(a - pd.Timedelta(minutes=-m[0]) <= t5 <= b + pd.Timedelta(minutes=m[1]) for a, b in eps):
+                    continue
+                rows.append({"room": room, "ts": t, "truth": self.st.truth.close_minutes(room, t.floor("1min"))})
+        return pd.DataFrame(rows)
+
+    def timeout_table(self, dur):
+        rows = []
+        grid = self.d["timeout_grid"]
+        for room in ["pooled"] + self.st.sensor_rooms:
+            g = dur if room == "pooled" else dur[dur.room == room]
+            for tmo in grid + ["live"]:
+                if not len(g):
+                    continue
+                pred = np.array([self.d["close_min"].get(r, self.d["close_default_min"]) for r in g.room]) if tmo == "live" else np.full(len(g), float(tmo))
+                e = pred - g.truth.values
+                rows.append({"room": room, "timeout": tmo if tmo != "live" else "heatd", "n": len(g), "cost_early_x2": float(np.where(e < 0, -2 * e, e).mean()), "mae_min": float(np.abs(e).mean()), "median_err_min": float(np.median(e)), "early_gt5": float((e < -5).mean()), "late_gt5": float((e > 5).mean()), "within5": float((np.abs(e) <= 5).mean())})
+        return pd.DataFrame(rows)
+
+    def verdict(self, tt):
+        d = self.d
+        out = {}
+        for room in self.st.sensor_rooms:
+            g = tt[(tt.room == room) & (tt.timeout != "heatd")]
+            cur = tt[(tt.room == room) & (tt.timeout == "heatd")]
+            if g.empty:
+                continue
+            best = g.loc[g.cost_early_x2.idxmin()]
+            now = float(cur.iloc[0].timeout if False else d["close_min"].get(room, d["close_default_min"]))
+            curcost = float(cur.cost_early_x2.iloc[0])
+            keep = abs(float(best.timeout) - now) <= d["keep_dist_min"] or curcost <= d["keep_cost_ratio"] * float(best.cost_early_x2)
+            out[room] = {"n": int(best.n), "current": now, "best_by_cost": float(best.timeout), "best_cost": float(best.cost_early_x2), "current_cost": curcost, "best_by_mae": float(g.loc[g.mae_min.idxmin()].timeout), "low_n": bool(best.n < d["min_episodes"]), "verdict": "confirm" if keep else "revise"}
+        return out
+
+
+def run_drop1k(cfg=CONFIG):
+    out = cfg["out"]
+    cr = cfg["drop1k"]["criteria"]
+    pre = f"PRE-REGISTERED (written before computing): on sensor rooms pooled, parity set = trvair estimator coverage from {cfg['events_from']}: (1) drop1k replica precision >= {cr['precision_min']}; (2) drop1k recall >= live v3 recall; (3) |drop1k precision - trvair grid rule (TRV-only, LOHO-tuned) precision| <= {cr['parity_precision']}. Close timeouts: keep a room value if the cost-minimising grid value is within {cfg['drop1k']['keep_dist_min']} min or the current cost <= {cfg['drop1k']['keep_cost_ratio']} x the minimum; else revise."
+    (out / "drop1k_criteria.txt").write_text(pre)
+    print(pre)
+    st = Study(cfg)
+    st.fit_estimates()
+    lab = st.label_events()
+    c, _ = st.part_c(lab)
+    ds = Drop1kStudy(st)
+    t_end = pd.Timestamp(ds.data_end).floor("5min")
+    idx_full = st.full_index
+    first = stamp(cfg["events_from"])
+    ev = ds.alarms(first - pd.Timedelta(minutes=cfg["drop1k"]["carry_min"] + 30), t_end)
+    opens = {r: [from_ms(e["ts"]) for e in x if e["state"] == "open" and from_ms(e["ts"]) >= first] for r, x in ev.items()}
+    al5 = {r: [t.ceil("5min") for t in x] for r, x in opens.items()}
+    live = {r: [t.ceil("5min") for t in st.ev[(st.ev.kind == "window_open") & (st.ev.room == r)].ts] for r in st.sensor_rooms}
+    rule = cfg["rule"]
+    out_s = st.out_series()
+    grid = {r: dedupe(st.fires(st.series[r, "raw"].where(st.cov[r]), 1.0, out_s), rule["refractory_min"]) for r in st.sensor_rooms}
+    tabs = []
+    for name, a in (("drop1k_replica", al5), ("live_v3", live), ("grid_raw_theta1.0", grid)):
+        t = ds.tally(a, st.cov, idx_full)
+        t.insert(0, "rule", name)
+        t.insert(1, "set", "parity_cov")
+        tabs.append(t)
+    own = {r: ds.own_cov(r, idx_full) for r in st.sensor_rooms}
+    t = ds.tally(al5, own, idx_full)
+    t.insert(0, "rule", "drop1k_replica")
+    t.insert(1, "set", "truth_cov_same_period")
+    tabs.append(t)
+    ext = pd.date_range(stamp(cfg["truth_from"]).ceil("5min"), t_end, freq="5min")
+    evx = ds.alarms(stamp(cfg["truth_from"]) - pd.Timedelta(minutes=cfg["drop1k"]["carry_min"] + 30), t_end)
+    alx = {r: [from_ms(e["ts"]).ceil("5min") for e in x if e["state"] == "open" and from_ms(e["ts"]) >= stamp(cfg["truth_from"])] for r, x in evx.items()}
+    t = ds.tally(alx, {r: ds.own_cov(r, ext) for r in st.sensor_rooms}, ext)
+    t.insert(0, "rule", "drop1k_replica")
+    t.insert(1, "set", "truth_cov_from_truth_from")
+    tabs.append(t)
+    res_t = pd.concat(tabs, ignore_index=True)
+    res_t.to_csv(out / "drop1k_scores.csv", index=False)
+    dur = ds.durations(ev, st.cov)
+    dur.to_csv(out / "drop1k_durations.csv", index=False)
+    tt = ds.timeout_table(dur)
+    tt.to_csv(out / "drop1k_timeouts.csv", index=False)
+    pooled = lambda rule, set_: res_t[(res_t.rule == rule) & (res_t.set == set_) & (res_t.room == "pooled")].iloc[0]
+    d1, lv = pooled("drop1k_replica", "parity_cov"), pooled("live_v3", "parity_cov")
+    gr = c[(c.rule == "raw") & (c["head"] == "pooled")].iloc[0]
+    checks = {
+        "precision>=%.2f" % cr["precision_min"]: bool(d1.precision >= cr["precision_min"]),
+        "recall>=live": bool(d1.recall >= lv.recall),
+        "parity_with_grid_raw_tuned<=%.2f" % cr["parity_precision"]: bool(abs(d1.precision - gr.precision) <= cr["parity_precision"]),
+    }
+    summary = {"data_end": str(ds.data_end), "drop1k": {"precision": float(d1.precision), "recall": float(d1.recall), "alarms": int(d1.n), "episodes": int(d1.ep)}, "live_v3": {"precision": float(lv.precision), "recall": float(lv.recall)}, "grid_raw_tuned": {"precision": float(gr.precision), "recall": float(gr.recall)}, "criteria": checks, "all_pass": all(checks.values()), "close_verdict": ds.verdict(tt), "durations_n": len(dur)}
+    (out / "drop1k_results.json").write_text(json.dumps(summary, indent=1, default=str))
+    pd.set_option("display.width", 250)
+    print(res_t.round(3).to_string(index=False))
+    print(c[c["head"] == "pooled"].round(3).to_string(index=False))
+    print(tt.round(2).to_string(index=False))
+    print(json.dumps(summary, indent=1, default=str))
+    return summary
+
+
 def run(cfg=CONFIG):
     st = Study(cfg)
     out = cfg["out"]
@@ -781,4 +1036,4 @@ def run(cfg=CONFIG):
 
 
 if __name__ == "__main__":
-    run()
+    run_drop1k() if sys.argv[1:] == ["drop1k"] else run()
