@@ -62,3 +62,13 @@ def test_label_rule_needs_a_temperature_drop_and_humidity_alone_is_not_enough():
     t.cfg = CONFIG
     t5, corr = t.crit("kueche", np.array([0.6, 0.3, 0.1, 0.3]), np.array([0.0, 2.0, 3.0, 0.5]), np.array([np.nan] * 4), np.array([np.nan] * 4))
     assert list(t5 | corr) == [True, True, False, False]
+
+
+def test_pooled_burst_bias_is_the_weighted_mean_of_absolute_group_biases():
+    from heattrain.trvair import Estimator
+    idx = pd.date_range("2026-12-01", periods=8, freq="5min", tz="UTC")
+    s = pd.DataFrame({"room": ["a"] * 4 + ["b"] * 4, "head": 1, "air": 20.0, "burst_max": 50.0}, index=idx)
+    est = {"raw": np.full(8, 21.0), "m": np.r_[np.full(4, 21.0), np.full(4, 19.0)]}
+    t = Estimator(CONFIG).score(s, est, np.ones(8, bool), ["room"])
+    m = t[(t.model == "m") & (t.group == "all")].iloc[0]
+    assert abs(m.abs_bias_burst_k - 1.0) < 1e-9 and abs(m.bias_burst) < 1e-9
