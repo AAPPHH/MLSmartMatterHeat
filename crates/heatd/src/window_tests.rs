@@ -646,3 +646,14 @@ fn drop1k_never_changes_the_live_window_state() {
     assert_eq!((off_n, on_n > 0), (0, true));
     assert_eq!((off_events, off_views, off_open), (on_events, on_views, on_open));
 }
+
+#[test]
+fn setback_off_rooms_log_a_suppressed_alarm_and_never_open() {
+    let mut s = Sim::warm("[window]\nsetback_off = ['wohnzimmer']\n");
+    s.drops([0.3, 0.0, 0.3], 12);
+    assert_eq!(s.open(), vec!["kueche"], "{:?}", s.events);
+    let sup = s.of("window_suppressed");
+    assert_eq!(sup.len(), 1, "{:?}", s.events);
+    assert_eq!((sup[0].room.as_str(), sup[0].detail["reason"].as_str()), ("wohnzimmer", Some("setback_off")));
+    assert!(s.w.open_ago_min("wohnzimmer", s.t).is_none());
+}

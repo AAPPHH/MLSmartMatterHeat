@@ -927,19 +927,27 @@ impl Windows {
 
     fn legacy_open(&mut self, config: &Config, now: i64) -> Vec<WinEvent> {
         let pending: Vec<(String, Pulse)> = self.rooms.iter_mut().filter_map(|(n, r)| r.pulse.take().map(|p| (n.clone(), p))).collect();
-        pending.into_iter().map(|(name, p)| self.open_event(config, &name, &p, "auto", now)).collect()
+        pending.into_iter().filter_map(|(name, p)| self.open_event(config, &name, &p, "auto", now)).collect()
     }
 
-    fn open_event(&mut self, config: &Config, room: &str, p: &Pulse, source: &'static str, now: i64) -> WinEvent {
+    fn open_event(&mut self, config: &Config, room: &str, p: &Pulse, source: &'static str, now: i64) -> Option<WinEvent> {
         let own = p.z.get(room).copied().flatten().unwrap_or(f64::NAN);
         let w = self.rooms.entry(room.into()).or_default();
+        if config.window.setback_off.iter().any(|r| r == room) {
+            if w.logged.get("setback_off").is_some_and(|t| now - t < SUPPRESS_LOG_MS) {
+                return None;
+            }
+            w.suppressed += 1;
+            w.logged.insert("setback_off", now);
+            return Some(WinEvent { kind: lake::kind::WINDOW_SUPPRESSED, room: room.into(), detail: json!({"room": room, "detector": DETECTOR, "reason": "setback_off", "source": source, "channel": p.channel, "z": p.z, "house": p.house, "bundle": p.bundle}) });
+        }
         w.active = Some(Active { source, first_ms: now, since_ms: now, score: Some((p.house, own)) });
         w.reference = w.air.reference(now);
         w.auto_opens += 1;
         let text = if source == "fusion" || p.reason.is_empty() { w.fusion.reason(true) } else { p.reason.clone() };
         let fusion = json!({"p": w.fusion.p(), "own_p": w.fusion.own_p(), "channels": w.fusion.breakdown(), "text": w.fusion.reason(true)});
         self.raise(&config.window, room, "open", Some(text.clone()), now);
-        WinEvent { kind: lake::kind::WINDOW_OPEN, room: room.into(), detail: json!({"room": room, "source": source, "detector": DETECTOR, "channel": p.channel, "reason": text, "rooms": p.rooms, "z": p.z, "house": p.house, "threshold": p.threshold, "bundle": p.bundle, "scored_ms": p.scored_ms, "fusion": fusion}) }
+        Some(WinEvent { kind: lake::kind::WINDOW_OPEN, room: room.into(), detail: json!({"room": room, "source": source, "detector": DETECTOR, "channel": p.channel, "reason": text, "rooms": p.rooms, "z": p.z, "house": p.house, "threshold": p.threshold, "bundle": p.bundle, "scored_ms": p.scored_ms, "fusion": fusion}) })
     }
 
     fn neighbours(config: &Config, room: &str) -> Vec<String> {
@@ -1077,7 +1085,7 @@ impl Windows {
         let coupled = self.rooms.get(room).is_some_and(|w| w.fusion.couple >= COUPLE_SUPPORT);
         let source = if independent || coupled || pulse.is_none() { "fusion" } else { "auto" };
         let pulse = pulse.unwrap_or_else(|| Pulse { chan: Chan::Trv, channel: "fusion".into(), reason: String::new(), rooms: vec![room.into()], z: BTreeMap::new(), house: f64::NAN, threshold: f64::NAN, bundle: self.det.version().unwrap_or("").into(), scored_ms: ts_ms });
-        Some(self.open_event(config, room, &pulse, source, ts_ms))
+        self.open_event(config, room, &pulse, source, ts_ms)
     }
 
     pub fn view(&self, room: &str, now: i64) -> Value {

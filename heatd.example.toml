@@ -165,6 +165,7 @@ prompt_expire_min = 20.0
 prompt_gap_min = 10.0
 prompt_global_gap_min = 30.0
 prompt_max_per_day = 6
+setback_off = []
 
 [window.shadow]
 enabled = false
