@@ -1,6 +1,5 @@
 import glob
 import json
-import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -31,12 +30,11 @@ CONFIG = {
     "xgb_win_margin": 0.05,
     "crit": {"mae_gain": 0.30, "bias_gain": 0.50},
     "window_excl_pad_min": [10, 30],
-    "label": {"pre_min": 20, "post_min": 20, "drop_k": 0.5, "co2_outdoor": 420.0, "co2_drop": 150.0, "co2_frac": 0.25, "ah_drop": 1.5, "null_samples": 4000, "seed": 0},
+    "label": {"pre_min": 20, "post_min": 20, "drop_k": 0.5, "co2_outdoor": 420.0, "co2_drop": 150.0, "co2_frac": 0.25, "ah_drop": 1.5, "null_samples": 4000, "null_seed": 0, "null_exclude_min": 60},
     "rule": {"win_min": 20, "decay_per_h_k": 0.03, "grid_drop": [0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5], "refractory_min": 60, "match_min": [-15, 10], "truth_gap_min": 60},
     "close": {"max_min": 90, "min_min": 10, "grid_rebound": [0.05, 0.1, 0.15, 0.2, 0.3, 0.5], "grid_stall": [5, 10, 15, 20, 30], "truth_rebound": 0.1, "timeout_min": 20, "reopen_gap_min": 60},
     "wohn": {"from": "2026-12-06T05:00", "to": "2026-12-06T09:30"},
 }
-MIN = 60_000
 
 
 def stamp(text):
@@ -195,10 +193,6 @@ class Plant:
         c = self.cfg
         return c["map_before"] if t < self.swaps[0] else c["map_mid"] if t < self.swaps[1] else c["map_after"]
 
-    def room_of(self, head, t):
-        m = self.mapping(t)
-        return next(r for r, h in m.items() if h == head)
-
     def head_of(self, room, t):
         return self.mapping(t)[room]
 
@@ -280,10 +274,6 @@ class Plant:
         return s
 
 
-def burst_mask(s, cfg):
-    return s.burst_max.values >= cfg["burst"]["demand"]
-
-
 def excluded_by_windows(s, events, cfg):
     pre, post = cfg["window_excl_pad_min"]
     bad = np.zeros(len(s), bool)
@@ -339,6 +329,8 @@ class Estimator:
         raw = t[t.model == "raw"].set_index("group")
         t["mae_gain"] = 1 - t.mae / t.group.map(raw.mae)
         t["bias_burst_gain"] = 1 - t.bias_burst.abs() / t.group.map(raw.bias_burst.abs())
+        t["abs_bias_burst_k"] = t.bias_burst.abs()
+        t["met"] = (t.mae_gain >= c["crit"]["mae_gain"]) & (t.bias_burst_gain >= c["crit"]["bias_gain"]) & (t.model != "raw")
         return t
 
 
@@ -408,9 +400,14 @@ class Truth:
         m["dCO2"] = pre.co2.max() - post.co2.min() if has else np.nan
         m["co2pre"] = pre.co2.max() if has else np.nan
         t5, corr = self.crit(room, np.array(m["dT"]), np.array(m["dAH"]), np.array(m["dCO2"]), np.array(m["co2pre"]))
+        base = d.temp[t0 - pd.Timedelta(minutes=2) : t0].mean()
+        m["dT_after"] = base - post.temp.min()
         m["valid"] = bool(np.isfinite(m["dT"]) and pre.temp.notna().sum() > 3 and post.temp.notna().sum() > 3)
         m["by_temp"], m["by_corr"] = bool(t5), bool(corr)
         m["true"] = m["valid"] and (m["by_temp"] or m["by_corr"])
+        a5 = m["dT_after"] >= l["drop_k"]
+        a_c = (m["dT_after"] >= l["drop_k"] / 2) and bool(corr)
+        m["true_after_only"] = bool(m["valid"] and (a5 or a_c))
         return m
 
     def flags(self, room, index):
@@ -535,12 +532,26 @@ class Study:
         i = sub.index.searchsorted(t, side="right") - 1
         return bool(i >= 0 and t - sub.index[i] <= pd.Timedelta(minutes=30) and sub.burst_max.iloc[i] >= self.cfg["burst"]["demand"])
 
+    def null_rates(self, lab):
+        l = self.cfg["label"]
+        rng = np.random.default_rng(l["null_seed"])
+        res = {}
+        for room in self.sensor_rooms:
+            al = lab[lab.room == room].ts.values
+            lo, hi = self.full_index[0], self.full_index[-1] - pd.Timedelta(minutes=l["post_min"])
+            ts = [lo + pd.Timedelta(minutes=int(x)) for x in rng.integers(0, int((hi - lo).total_seconds() // 60), l["null_samples"])]
+            ts = [t for t in ts if not len(al) or np.abs((al - t.to_datetime64()).astype("timedelta64[m]").astype(float)).min() > l["null_exclude_min"]]
+            m = pd.DataFrame([self.truth.at(room, t) for t in ts])
+            m = m[m.valid]
+            res[room] = {"n": len(m), "true_rate": float(m.true.mean()), "temp_rate": float(m.by_temp.mean()), "after_only_true_rate": float(m.true_after_only.mean())}
+        return res
+
     def part_b(self, lab):
         v = lab[lab.valid & ~lab.dropped]
         rows = []
         for room, g in [("all", v)] + list(v.groupby("room")):
-            fa = g[~g.true]
-            rows.append({"room": room, "alarms": len(g), "true": int(g.true.sum()), "false": len(fa), "false_alarm_rate": len(fa) / max(len(g), 1), "false_after_burst": int(fa.burst.sum()), "false_after_burst_frac": float(fa.burst.mean()) if len(fa) else np.nan, "true_after_burst_frac": float(g[g.true].burst.mean()) if g.true.any() else np.nan, "temp_only_true": int(g.by_temp.sum()), "borderline_0.25_0.5": int(((g.dT >= 0.25) & (g.dT < 0.5)).sum())})
+            fa, fa2 = g[~g.true], g[~g.true_after_only]
+            rows.append({"room": room, "alarms": len(g), "true": int(g.true.sum()), "false": len(fa), "false_alarm_rate": len(fa) / max(len(g), 1), "false_after_burst": int(fa.burst.sum()), "false_after_burst_frac": float(fa.burst.mean()) if len(fa) else np.nan, "true_after_burst_frac": float(g[g.true].burst.mean()) if g.true.any() else np.nan, "temp_only_true": int(g.by_temp.sum()), "borderline_0.25_0.5": int(((g.dT >= 0.25) & (g.dT < 0.5)).sum()), "strict_after_only_false": len(fa2), "strict_after_only_false_rate": len(fa2) / max(len(g), 1), "strict_false_after_burst_frac": float(fa2.burst.mean()) if len(fa2) else np.nan})
         return pd.DataFrame(rows)
 
     def counts(self, room, alarms, eps, cov):
@@ -623,17 +634,17 @@ class Study:
         self.pick = pick
         flt = []
         valid = lab[lab.valid & ~lab.dropped]
-        for src in ("raw", "lo"):
+        for src, hi in [(s_, h_) for s_ in ("raw", "lo") for h_ in (r["match_min"][1], 0)]:
             kept = []
             for _, e in valid.iterrows():
                 th = pick.get((src, e["head"]), np.median(r["grid_drop"]))
                 fr = self.fires(self.series[e.room, src].where(self.cov[e.room]), th, out)
                 t0 = e.ts
-                kept.append(any(t0 + pd.Timedelta(minutes=r["match_min"][0]) <= f <= t0 + pd.Timedelta(minutes=r["match_min"][1]) for f in fr))
+                kept.append(any(t0 + pd.Timedelta(minutes=r["match_min"][0]) <= f <= t0 + pd.Timedelta(minutes=hi) for f in fr))
             k = np.array(kept)
             tr = valid.true.values
-            flt.append({"rule": src, "kept": int(k.sum()), "kept_true": int((k & tr).sum()), "true_total": int(tr.sum()), "precision": float((k & tr).sum() / max(k.sum(), 1)), "recall": float((k & tr).sum() / max(tr.sum(), 1))})
-        flt.append({"rule": "live", "kept": len(valid), "kept_true": int(valid.true.sum()), "true_total": int(valid.true.sum()), "precision": float(valid.true.mean()), "recall": 1.0})
+            flt.append({"rule": src, "match_hi_min": hi, "kept": int(k.sum()), "kept_true": int((k & tr).sum()), "true_total": int(tr.sum()), "precision": float((k & tr).sum() / max(k.sum(), 1)), "recall": float((k & tr).sum() / max(tr.sum(), 1))})
+        flt.append({"rule": "live", "match_hi_min": np.nan, "kept": len(valid), "kept_true": int(valid.true.sum()), "true_total": int(valid.true.sum()), "precision": float(valid.true.mean()), "recall": 1.0})
         return t, pd.DataFrame(flt)
 
     def part_d(self, lab):
@@ -666,7 +677,7 @@ class Study:
                     pred[m] = v[f"{src}_{pre}{best}"].values[m]
                 rows.append(stat(f"{kind}_" + ("trv" if src == "raw" else "est"), pred, v.truth.values))
         t = pd.DataFrame(rows)
-        info = {"episodes": len(v), "truth_median_min": float(v.truth.median()), "truth_mean_min": float(v.truth.mean()), "truth_gt20": float((v.truth > c["timeout_min"] + tol).mean()), "truth_censored_at_max": float((v.truth >= c["max_min"]).mean()), "truth_quantiles": v.truth.quantile([0.1, 0.25, 0.5, 0.75, 0.9]).round(1).to_dict()}
+        info = {"episodes": len(v), "truth_median_min": float(v.truth.median()), "truth_mean_min": float(v.truth.mean()), "truth_gt20": float((v.truth > c["timeout_min"]).mean()), "truth_gt25": float((v.truth > c["timeout_min"] + tol).mean()), "truth_censored_at_max": float((v.truth >= c["max_min"]).mean()), "truth_quantiles": v.truth.quantile([0.1, 0.25, 0.5, 0.75, 0.9]).round(1).to_dict()}
         cl = self.ev[self.ev.kind == "window_close"]
         op = self.ev[self.ev.kind == "window_open"]
         ch = {}
@@ -734,9 +745,8 @@ def run(cfg=CONFIG):
     dv.to_csv(out / "d_episodes.csv", index=False)
     e, etab = st.part_e()
     etab.to_csv(out / "e_wohnzimmer.csv")
-    crit = cfg["crit"]
-    pooled = a["head"][a["head"].group == "all"].set_index("model")
-    res = {"xgb_wins": a["xgb_wins"], "xgb_vs_ridge_mae_gain": a["xgb_vs_ridge_mae_gain"], "crit_pooled_loho": {"mae_gain": float(pooled.loc["ridge", "mae_gain"]), "bias_burst_gain": float(pooled.loc["ridge", "bias_burst_gain"]), "met": bool(pooled.loc["ridge", "mae_gain"] >= crit["mae_gain"] and pooled.loc["ridge", "bias_burst_gain"] >= crit["bias_gain"])}, "c_rooms": crooms, "d": dinfo, "e": e, "thetas": {f"{k[0]}_{k[1]}": v for k, v in st.pick.items()}}
+    crit = {k: a[k][(a[k].model.isin(["ridge", "xgb", "offset"]))][["group", "model", "mae_gain", "bias_burst_gain", "abs_bias_burst_k", "met"]].to_dict("records") for k in ("room", "head")}
+    res = {"xgb_wins": a["xgb_wins"], "xgb_vs_ridge_mae_gain": a["xgb_vs_ridge_mae_gain"], "criteria": crit, "null_rates": st.null_rates(lab), "c_rooms": crooms, "d": dinfo, "e": e, "thetas": {f"{k[0]}_{k[1]}": v for k, v in st.pick.items()}}
     (out / "results.json").write_text(json.dumps(res, indent=1, default=str))
     pd.set_option("display.width", 250)
     for name, t in (("A room-held-out", a["room"]), ("A head-held-out", a["head"]), ("B", b), ("C standalone", c), ("C filter", flt), ("D", d), ("E", etab)):
