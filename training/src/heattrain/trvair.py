@@ -1,0 +1,750 @@
+import glob
+import json
+import sys
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import pyarrow.ipc as ipc
+from scipy.signal import lfilter
+
+ROOT = Path(__file__).resolve().parents[3]
+CONFIG = {
+    "raw": ROOT / "data" / "offline" / "raw",
+    "out": ROOT / "data" / "offline" / "trvair",
+    "swaps": ["2026-12-05T07:29", "2026-12-05T07:41"],
+    "swap_pad_min": 30,
+    "map_before": {"wohnzimmer": 5, "schlafzimmer": 6, "bad": 7, "kueche": 8},
+    "map_mid": {"wohnzimmer": 5, "schlafzimmer": 7, "bad": 6, "kueche": 8},
+    "map_after": {"wohnzimmer": 8, "schlafzimmer": 7, "bad": 6, "kueche": 5},
+    "sensors": {"kueche": 11, "schlafzimmer": 12},
+    "truth_from": "2026-11-09T19:30",
+    "events_from": "2026-11-24T00:00",
+    "step_min": 5,
+    "ffill_min": 90,
+    "taus_min": [10.0, 30.0, 90.0, 240.0],
+    "slope_min": [30, 90],
+    "ema_trv_min": 60.0,
+    "burst": {"demand": 40.0, "window_min": 90},
+    "dem_lag_min": 0,
+    "ridge_alpha": 30.0,
+    "xgb": {"n_estimators": 150, "max_depth": 3, "learning_rate": 0.05, "subsample": 0.8, "min_child_weight": 20, "random_state": 0},
+    "xgb_win_margin": 0.05,
+    "crit": {"mae_gain": 0.30, "bias_gain": 0.50},
+    "window_excl_pad_min": [10, 30],
+    "label": {"pre_min": 20, "post_min": 20, "drop_k": 0.5, "co2_outdoor": 420.0, "co2_drop": 150.0, "co2_frac": 0.25, "ah_drop": 1.5, "null_samples": 4000, "seed": 0},
+    "rule": {"win_min": 20, "decay_per_h_k": 0.03, "grid_drop": [0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5], "refractory_min": 60, "match_min": [-15, 10], "truth_gap_min": 60},
+    "close": {"max_min": 90, "min_min": 10, "grid_rebound": [0.05, 0.1, 0.15, 0.2, 0.3, 0.5], "grid_stall": [5, 10, 15, 20, 30], "truth_rebound": 0.1, "timeout_min": 20, "reopen_gap_min": 60},
+    "wohn": {"from": "2026-12-06T05:00", "to": "2026-12-06T09:30"},
+}
+MIN = 60_000
+
+
+def stamp(text):
+    return pd.Timestamp(text, tz="UTC")
+
+
+def read_arrows(path):
+    out = []
+    with open(path, "rb") as f:
+        try:
+            r = ipc.open_stream(f)
+            while True:
+                try:
+                    out.append(r.read_next_batch())
+                except StopIteration:
+                    break
+                except Exception:
+                    break
+        except Exception:
+            pass
+    return out
+
+
+class Lake:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        cfg["out"].mkdir(parents=True, exist_ok=True)
+
+    def table(self, name, cols, refresh=False):
+        cache = self.cfg["out"] / f"cache_{name}.pkl"
+        if cache.exists() and not refresh:
+            return pd.read_pickle(cache)
+        parts = [b.select(cols).to_pandas() for p in sorted(glob.glob(str(self.cfg["raw"] / name / "*.arrows"))) for b in read_arrows(p)]
+        df = pd.concat(parts, ignore_index=True).sort_values("ts").reset_index(drop=True)
+        df.to_pickle(cache)
+        return df
+
+    def attrs(self):
+        a = self.table("attribute_reports", ["ts", "node", "cluster", "attribute", "v_i64", "v_f64"])
+        return a[a.cluster == 513]
+
+    def readings(self):
+        d = self.table("device_readings", ["ts", "node", "cluster", "attribute", "value"])
+        return d[(d.attribute == 0) & d.cluster.isin([1026, 1029, 1037]) & d.node.isin(self.cfg["sensors"].values())]
+
+    def weather(self):
+        w = self.table("weather", ["ts", "kind", "temp_c"])
+        return w[w.kind == "obs"].drop_duplicates("ts").set_index("ts").temp_c
+
+    def events(self):
+        e = self.table("events", ["ts", "kind", "node", "detail"])
+        e = e[e.kind.astype(str).str.startswith("window_")].copy()
+        e["kind"] = e.kind.astype(str)
+        e["room"] = [json.loads(x).get("room") if x else None for x in e.detail]
+        return e
+
+
+def _ffill(s, index, limit_min):
+    pos = np.searchsorted(s.index.values, index.values, side="right") - 1
+    ok = pos >= 0
+    age = np.where(ok, (index.values - s.index.values[np.clip(pos, 0, None)]) / np.timedelta64(1, "m"), np.inf)
+    v = np.where(ok & (age <= limit_min), s.values[np.clip(pos, 0, None)], np.nan)
+    return pd.Series(v, index=index)
+
+
+def ema(x, tau, dt=1.0):
+    a = np.exp(-dt / tau)
+    x = np.nan_to_num(np.asarray(x, float))
+    return lfilter([1 - a], [1, -a], x)
+
+
+def rolling_max(x, n):
+    return pd.Series(x).rolling(n, min_periods=1).max().values
+
+
+def lagdiff(x, n):
+    out = np.full(len(x), np.nan)
+    out[n:] = np.asarray(x)[n:] - np.asarray(x)[:-n]
+    return out
+
+
+def shift(x, n):
+    x = np.asarray(x, float)
+    return np.concatenate([np.full(n, x[0]), x[: len(x) - n]]) if n > 0 else x
+
+
+def feature_frame(trv, dem, sp, out, cfg):
+    taus = cfg["taus_min"]
+    lag = cfg["dem_lag_min"]
+    dem0 = dem
+    dem = shift(np.nan_to_num(dem, nan=0.0), lag)
+    f = {f"ed{int(t)}": ema(dem, t) for t in taus}
+    f["trv_out"] = trv - out
+    f["sp_trv"] = np.clip(sp - trv, -10, 10)
+    for n in cfg["slope_min"]:
+        f[f"d{n}"] = lagdiff(trv, n) * 60.0 / n
+    f["trv_ema"] = trv - ema(np.where(np.isnan(trv), np.nanmean(trv), trv), cfg["ema_trv_min"])
+    f["ed30_out"] = f["ed30"] * f["trv_out"] / 100.0
+    f["burst_max"] = rolling_max(np.nan_to_num(dem0), cfg["burst"]["window_min"])
+    pos = shift(np.clip(sp - trv, 0, 10), lag)
+    for t in (10, 30, 90):
+        f[f"esp{t}"] = ema(pos, t)
+    for n in (30, 90):
+        f[f"mx{n}"] = rolling_max(np.nan_to_num(dem), n)
+    f["trv_c"] = trv
+    return f
+
+
+FEATURES = ["ed10", "ed30", "ed90", "ed240", "trv_out", "d30", "d90", "trv_ema", "ed30_out", "trv_c", "esp30", "esp90", "mx30", "mx90"]
+
+
+class Ridge:
+    def __init__(self, alpha):
+        self.alpha = alpha
+
+    def fit(self, X, y):
+        self.mu, self.sd = X.mean(0), X.std(0) + 1e-9
+        Z = (X - self.mu) / self.sd
+        self.b0 = y.mean()
+        self.w = np.linalg.solve(Z.T @ Z + self.alpha * len(Z) * np.eye(Z.shape[1]) / 1000.0, Z.T @ (y - self.b0))
+        return self
+
+    def predict(self, X):
+        return self.b0 + ((X - self.mu) / self.sd) @ self.w
+
+
+class Offset:
+    def fit(self, X, y):
+        self.b0 = y.mean()
+        return self
+
+    def predict(self, X):
+        return np.full(len(X), self.b0)
+
+
+class Boost:
+    def __init__(self, params):
+        self.params = params
+
+    def fit(self, X, y):
+        from xgboost import XGBRegressor
+        self.m = XGBRegressor(**self.params).fit(X, y)
+        return self
+
+    def predict(self, X):
+        return self.m.predict(X)
+
+
+class Plant:
+    def __init__(self, cfg, lake=None):
+        self.cfg = cfg
+        self.lake = lake or Lake(cfg)
+        self.swaps = [stamp(s) for s in cfg["swaps"]]
+
+    def mapping(self, t):
+        c = self.cfg
+        return c["map_before"] if t < self.swaps[0] else c["map_mid"] if t < self.swaps[1] else c["map_after"]
+
+    def room_of(self, head, t):
+        m = self.mapping(t)
+        return next(r for r, h in m.items() if h == head)
+
+    def head_of(self, room, t):
+        return self.mapping(t)[room]
+
+    def dropped(self, index):
+        pad = pd.Timedelta(minutes=self.cfg["swap_pad_min"])
+        bad = np.zeros(len(index), bool)
+        for s in self.swaps:
+            bad |= (index >= s - pad) & (index <= s + pad)
+        return bad
+
+    def sensor_series(self, index):
+        d = self.lake.readings()
+        out = {}
+        for room, node in self.cfg["sensors"].items():
+            g = d[d.node == node]
+            cols = {}
+            for name, cl, k in (("temp", 1026, 100.0), ("rh", 1029, 100.0), ("co2", 1037, 1.0)):
+                x = g[g.cluster == cl]
+                if len(x):
+                    s = pd.Series(x.value.values / k, index=pd.DatetimeIndex(x.ts))
+                    cols[name] = s.groupby(level=0).last()
+            out[room] = cols
+        return out
+
+    def build(self):
+        c = self.cfg
+        a = self.lake.attrs()
+        wx = self.lake.weather()
+        t0 = stamp(c["truth_from"]).floor("1min")
+        t1 = a.ts.max().floor("1min")
+        idx = pd.date_range(t0, t1, freq="1min")
+        sens = self.sensor_series(idx)
+        out = _ffill(wx, idx, 180.0).interpolate(limit_direction="both").values
+        frames = {}
+        for head in sorted(c["map_before"].values()):
+            g = a[a.node == head]
+            def one(attr, scale):
+                x = g[g.attribute == attr]
+                v = np.where(x.v_i64.notna(), x.v_i64, x.v_f64) / scale
+                return _ffill(pd.Series(v, index=pd.DatetimeIndex(x.ts)).groupby(level=0).last(), idx, c["ffill_min"]).values
+            trv, dem, sp = one(0, 100.0), one(8, 1.0), one(18, 100.0)
+            dem = np.where((dem >= 0) & (dem <= 100), dem, np.nan)
+            f = feature_frame(trv, dem, sp, out, c)
+            df = pd.DataFrame(f, index=idx)
+            df["trv"], df["dem"], df["sp"], df["out"] = trv, dem, sp, out
+            df["head"] = head
+            df["room"] = self.rooms_for(head, idx)
+            frames[head] = df
+        self.index, self.sens, self.frames = idx, sens, frames
+        return frames
+
+    def rooms_for(self, head, idx):
+        c = self.cfg
+        inv = [{h: r for r, h in c[k].items()}[head] for k in ("map_before", "map_mid", "map_after")]
+        return np.where(idx < self.swaps[0], inv[0], np.where(idx < self.swaps[1], inv[1], inv[2]))
+
+    def air(self, room, kind, index, how="mean"):
+        s = self.sens.get(room, {}).get(kind)
+        if s is None:
+            return pd.Series(np.nan, index=index)
+        step = f"{self.cfg['step_min']}min"
+        r = s.resample(step, label="right", closed="right").mean() if how == "mean" else s.resample(step, label="right", closed="right").last()
+        return r.reindex(index)
+
+    def samples(self):
+        c = self.cfg
+        step = c["step_min"]
+        rows = []
+        for head, df in self.frames.items():
+            d = df[df.index.minute % step == 0].copy()
+            d["air"] = np.nan
+            for room in c["sensors"]:
+                m = d.room == room
+                if m.any():
+                    d.loc[m, "air"] = self.air(room, "temp", d.index[m]).values
+            rows.append(d)
+        s = pd.concat(rows)
+        s["drop"] = self.dropped(s.index)
+        return s
+
+
+def burst_mask(s, cfg):
+    return s.burst_max.values >= cfg["burst"]["demand"]
+
+
+def excluded_by_windows(s, events, cfg):
+    pre, post = cfg["window_excl_pad_min"]
+    bad = np.zeros(len(s), bool)
+    for _, e in events[events.kind == "window_episode"].iterrows():
+        d = json.loads(e.detail)
+        a, b = pd.Timestamp(d["start_ms"], unit="ms", tz="UTC") - pd.Timedelta(minutes=pre), pd.Timestamp(d["end_ms"], unit="ms", tz="UTC") + pd.Timedelta(minutes=post)
+        bad |= (s.index >= a) & (s.index <= b) & (s.room.values == d["room"])
+    return bad
+
+
+class Estimator:
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def models(self):
+        return {"offset": lambda: Offset(), "ridge": lambda: Ridge(self.cfg["ridge_alpha"]), "xgb": lambda: Boost(self.cfg["xgb"])}
+
+    def usable(self, s, bad):
+        m = s[FEATURES + ["trv"]].notna().all(axis=1).values & ~s["drop"].values & ~bad
+        return m
+
+    def fit(self, s, mask, name):
+        t = s[mask]
+        return self.models()[name]().fit(t[FEATURES].values, (t.air - t.trv).values)
+
+    def estimate(self, model, s):
+        return s.trv.values + model.predict(np.nan_to_num(s[FEATURES].values))
+
+    def cross(self, s, bad, scheme):
+        ok = self.usable(s, bad) & s.air.notna().values
+        key = s.room.values if scheme == "room" else s["head"].values
+        out = {n: np.full(len(s), np.nan) for n in self.models()}
+        for g in np.unique(key[ok]):
+            test, train = ok & (key == g), ok & (key != g) & (s.room.isin(list(self.cfg["sensors"])).values)
+            for n in out:
+                out[n][test] = self.estimate(self.fit(s, train, n), s[test])
+        out["raw"] = s.trv.values
+        return out, ok
+
+    def score(self, s, est, ok, keys):
+        c = self.cfg
+        r = s[ok][["room", "head", "air", "burst_max"]].copy()
+        for n, v in est.items():
+            r[n] = v[ok]
+        r["burst"] = r.burst_max >= c["burst"]["demand"]
+        rows = []
+        for key, g in [("all", r)] + list(r.groupby(keys)):
+            for n in est:
+                e = g[n] - g.air
+                b = g[g.burst]
+                rows.append({"group": str(key), "model": n, "n": len(g), "mae": e.abs().mean(), "bias": e.mean(), "n_burst": len(b), "bias_burst": (b[n] - b.air).mean() if len(b) else np.nan, "mae_burst": (b[n] - b.air).abs().mean() if len(b) else np.nan})
+        t = pd.DataFrame(rows)
+        raw = t[t.model == "raw"].set_index("group")
+        t["mae_gain"] = 1 - t.mae / t.group.map(raw.mae)
+        t["bias_burst_gain"] = 1 - t.bias_burst.abs() / t.group.map(raw.bias_burst.abs())
+        return t
+
+
+def abs_humidity(t, rh):
+    return 216.7 * (rh / 100.0 * 6.112 * np.exp(17.62 * t / (243.12 + t))) / (273.15 + t)
+
+
+def dedupe(times, gap_min):
+    out, last = [], None
+    for t in sorted(times):
+        if last is None or t - last > pd.Timedelta(minutes=gap_min):
+            out.append(t)
+            last = t
+    return out
+
+
+def drop_signal(e, win_steps, decay_per_h, win_min, out):
+    rm = e.rolling(win_steps + 1, min_periods=win_steps + 1).max()
+    return rm - e - decay_per_h * (rm - out).clip(lower=0) * win_min / 60.0
+
+
+def rebound_close(e, t0, rho, min_min, max_min):
+    w = e[t0 : t0 + pd.Timedelta(minutes=max_min)].dropna()
+    if len(w) < 2:
+        return float(max_min)
+    mins = (w.index - t0).total_seconds().values / 60.0
+    rise = w.values - np.minimum.accumulate(w.values)
+    hit = np.where((rise >= rho) & (mins >= min_min))[0]
+    return float(mins[hit[0]]) if len(hit) else float(max_min)
+
+
+def stall_close(e, t0, stall_min, min_min, max_min):
+    w = e[t0 : t0 + pd.Timedelta(minutes=max_min)].dropna()
+    if len(w) < 2:
+        return float(max_min)
+    mins = (w.index - t0).total_seconds().values / 60.0
+    run = np.minimum.accumulate(w.values)
+    last = np.maximum.accumulate(np.where(np.r_[True, run[1:] < run[:-1] - 1e-9], mins, -np.inf))
+    hit = np.where((mins - last >= stall_min) & (mins >= min_min))[0]
+    return float(mins[hit[0]]) if len(hit) else float(max_min)
+
+
+class Truth:
+    def __init__(self, plant):
+        c = plant.cfg
+        self.cfg = c
+        idx = pd.date_range(stamp(c["truth_from"]).floor("1min"), plant.index[-1], freq="1min")
+        self.g = {}
+        for room, cols in plant.sens.items():
+            d = pd.DataFrame({k: v.resample("1min").mean().reindex(idx).interpolate(limit=10) for k, v in cols.items()})
+            d["ah"] = abs_humidity(d.temp, d.rh)
+            self.g[room] = d
+
+    def crit(self, room, dT, dAH, dCO2, co2pre):
+        l = self.cfg["label"]
+        co2 = np.where(np.isnan(dCO2), False, (dCO2 >= l["co2_drop"]) & (dCO2 >= l["co2_frac"] * np.maximum(co2pre - l["co2_outdoor"], 1.0)))
+        t5 = dT >= l["drop_k"]
+        corr = (dT >= l["drop_k"] / 2) & ((dAH >= l["ah_drop"]) | co2)
+        return t5, corr
+
+    def at(self, room, t0):
+        l = self.cfg["label"]
+        d = self.g[room]
+        pre, post = d[t0 - pd.Timedelta(minutes=l["pre_min"]) : t0], d[t0 : t0 + pd.Timedelta(minutes=l["post_min"])]
+        m = {"dT": pre.temp.max() - post.temp.min(), "dAH": pre.ah.max() - post.ah.min()}
+        has = "co2" in d
+        m["dCO2"] = pre.co2.max() - post.co2.min() if has else np.nan
+        m["co2pre"] = pre.co2.max() if has else np.nan
+        t5, corr = self.crit(room, np.array(m["dT"]), np.array(m["dAH"]), np.array(m["dCO2"]), np.array(m["co2pre"]))
+        m["valid"] = bool(np.isfinite(m["dT"]) and pre.temp.notna().sum() > 3 and post.temp.notna().sum() > 3)
+        m["by_temp"], m["by_corr"] = bool(t5), bool(corr)
+        m["true"] = m["valid"] and (m["by_temp"] or m["by_corr"])
+        return m
+
+    def flags(self, room, index):
+        l = self.cfg["label"]
+        d = self.g[room]
+        n = l["pre_min"] + 1
+        dT = d.temp.rolling(n, min_periods=n).max() - d.temp
+        dAH = d.ah.rolling(n, min_periods=n).max() - d.ah
+        if "co2" in d:
+            dC, cp = d.co2.rolling(n, min_periods=n).max() - d.co2, d.co2.rolling(n, min_periods=n).max()
+        else:
+            dC, cp = pd.Series(np.nan, index=d.index), pd.Series(np.nan, index=d.index)
+        t5, corr = self.crit(room, dT.values, dAH.values, dC.values, cp.values)
+        f = pd.Series(t5 | corr, index=d.index).reindex(index, fill_value=False)
+        return f & dT.reindex(index).notna()
+
+    def episodes(self, flags):
+        gap = pd.Timedelta(minutes=self.cfg["rule"]["truth_gap_min"])
+        eps = []
+        for t in flags.index[flags.values]:
+            if eps and t - eps[-1][1] <= gap:
+                eps[-1][1] = t
+            else:
+                eps.append([t, t])
+        return eps
+
+    def close_minutes(self, room, t0):
+        c = self.cfg["close"]
+        d = self.g[room].temp.rolling(3, min_periods=1, center=True).mean()
+        return rebound_close(d, t0, c["truth_rebound"], 3, c["max_min"])
+
+
+def f1(tp, fp, fn):
+    return 2 * tp / max(2 * tp + fp + fn, 1)
+
+
+class Study:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lake = Lake(cfg)
+        self.plant = Plant(cfg, self.lake)
+        self.plant.build()
+        self.S = self.plant.samples()
+        self.ev = self.lake.events()
+        self.ev = self.ev[self.ev.ts >= stamp(cfg["events_from"])]
+        self.bad = excluded_by_windows(self.S, self.ev, cfg)
+        self.est = Estimator(cfg)
+        self.truth = Truth(self.plant)
+        self.heads = sorted(cfg["map_before"].values())
+        self.full_index = pd.date_range(stamp(cfg["events_from"]), self.S.index.max(), freq=f"{cfg['step_min']}min")
+        self.sensor_rooms = list(cfg["sensors"])
+
+    def fit_estimates(self):
+        S, E = self.S, self.est
+        ok = E.usable(S, self.bad) & S.air.notna().values & S.room.isin(self.sensor_rooms).values
+        full = E.fit(S, ok, "ridge")
+        self.lo, self.glob = {}, {}
+        for h in self.heads:
+            sub = S[S["head"] == h]
+            valid = sub[FEATURES + ["trv"]].notna().all(axis=1).values
+            m = ok & (S["head"].values != h)
+            self.lo[h] = pd.Series(np.where(valid, E.estimate(E.fit(S, m, "ridge"), sub), np.nan), index=sub.index)
+            self.glob[h] = pd.Series(np.where(valid, E.estimate(full, sub), np.nan), index=sub.index)
+
+    def part_a(self):
+        out = {}
+        S, E = self.S, self.est
+        for sc, keys in (("room", ["room", "head"]), ("head", ["head"])):
+            est, ok = E.cross(S, self.bad, sc)
+            t = E.score(S, est, ok, keys)
+            out[sc] = t
+        wins = {}
+        for k in ("room", "head"):
+            p = out[k][out[k].group == "all"].set_index("model")
+            wins[k] = float(1 - p.loc["xgb", "mae"] / p.loc["ridge", "mae"])
+        out["xgb_vs_ridge_mae_gain"] = wins
+        out["xgb_wins"] = bool(min(wins.values()) > self.cfg["xgb_win_margin"])
+        return out
+
+    def room_series(self, room, source):
+        parts = []
+        for h in self.heads:
+            sub = self.S[(self.S["head"] == h) & (self.S.room == room)]
+            if not len(sub):
+                continue
+            v = sub.trv if source == "raw" else (self.lo[h] if source == "lo" else self.glob[h]).reindex(sub.index)
+            parts.append(v.where(~sub["drop"]))
+        s = pd.concat(parts).sort_index() if parts else pd.Series(dtype=float)
+        return s.reindex(self.full_index)
+
+    def out_series(self):
+        o = self.S[self.S["head"] == self.heads[0]].out
+        return o.reindex(self.full_index).ffill()
+
+    def coverage(self, room, est):
+        step = self.cfg["step_min"]
+        t = self.truth.g[room].temp.resample(f"{step}min", label="right", closed="right").mean().reindex(self.full_index)
+        return est.notna() & t.notna()
+
+    def head_at(self, room, t):
+        return self.plant.head_of(room, t)
+
+    def fires(self, est, theta, out):
+        r = self.cfg["rule"]
+        n = r["win_min"] // self.cfg["step_min"]
+        sig = drop_signal(est, n, r["decay_per_h_k"], r["win_min"], out)
+        return list(sig.index[(sig >= theta).values])
+
+    def label_events(self):
+        rows = []
+        o = self.ev[(self.ev.kind == "window_open") & self.ev.room.isin(self.sensor_rooms)]
+        for _, e in o.iterrows():
+            t0 = e.ts.floor("1min")
+            m = self.truth.at(e.room, t0)
+            h = self.head_at(e.room, t0)
+            m.update({"room": e.room, "ts": e.ts, "head": h, "burst": self.burst_at(h, e.ts), "dropped": bool(self.plant.dropped(pd.DatetimeIndex([e.ts]))[0])})
+            rows.append(m)
+        return pd.DataFrame(rows)
+
+    def burst_at(self, head, t):
+        sub = self.S[self.S["head"] == head]
+        i = sub.index.searchsorted(t, side="right") - 1
+        return bool(i >= 0 and t - sub.index[i] <= pd.Timedelta(minutes=30) and sub.burst_max.iloc[i] >= self.cfg["burst"]["demand"])
+
+    def part_b(self, lab):
+        v = lab[lab.valid & ~lab.dropped]
+        rows = []
+        for room, g in [("all", v)] + list(v.groupby("room")):
+            fa = g[~g.true]
+            rows.append({"room": room, "alarms": len(g), "true": int(g.true.sum()), "false": len(fa), "false_alarm_rate": len(fa) / max(len(g), 1), "false_after_burst": int(fa.burst.sum()), "false_after_burst_frac": float(fa.burst.mean()) if len(fa) else np.nan, "true_after_burst_frac": float(g[g.true].burst.mean()) if g.true.any() else np.nan, "temp_only_true": int(g.by_temp.sum()), "borderline_0.25_0.5": int(((g.dT >= 0.25) & (g.dT < 0.5)).sum())})
+        return pd.DataFrame(rows)
+
+    def counts(self, room, alarms, eps, cov):
+        c = self.cfg["rule"]["match_min"]
+        lo, hi = pd.Timedelta(minutes=-c[0]), pd.Timedelta(minutes=c[1])
+        per = {}
+        for t in alarms:
+            if not cov.get(t, False):
+                continue
+            h = self.head_at(room, t)
+            d = per.setdefault(h, {"n": 0, "tp": 0, "ep": 0, "det": 0})
+            d["n"] += 1
+            d["tp"] += any(a - lo <= t <= b + hi for a, b in eps)
+        for a, b in eps:
+            h = self.head_at(room, a)
+            d = per.setdefault(h, {"n": 0, "tp": 0, "ep": 0, "det": 0})
+            d["ep"] += 1
+            d["det"] += any(a - lo <= t <= b + hi and cov.get(t, False) for t in alarms)
+        return per
+
+    def part_c(self, lab):
+        r = self.cfg["rule"]
+        out = self.out_series()
+        self.cov, self.eps, self.series = {}, {}, {}
+        for room in self.sensor_rooms:
+            for src in ("raw", "lo"):
+                self.series[room, src] = self.room_series(room, src)
+            cov = self.coverage(room, self.series[room, "lo"])
+            self.cov[room] = cov
+            self.eps[room] = self.truth.episodes(self.truth.flags(room, self.full_index) & cov)
+        live = {room: list(self.ev[(self.ev.kind == "window_open") & (self.ev.room == room)].ts) for room in self.sensor_rooms}
+        grid = {}
+        table = []
+        for src in ("raw", "lo"):
+            for th in r["grid_drop"]:
+                tot = {}
+                for room in self.sensor_rooms:
+                    al = dedupe(self.fires(self.series[room, src].where(self.cov[room]), th, out), r["refractory_min"])
+                    for h, d in self.counts(room, al, self.eps[room], self.cov[room]).items():
+                        t = tot.setdefault(h, {"n": 0, "tp": 0, "ep": 0, "det": 0})
+                        for k in t:
+                            t[k] += d[k]
+                grid[src, th] = tot
+        liveq = {}
+        for room in self.sensor_rooms:
+            al = [t.ceil("5min") for t in live[room]]
+            for h, d in self.counts(room, al, self.eps[room], self.cov[room]).items():
+                t = liveq.setdefault(h, {"n": 0, "tp": 0, "ep": 0, "det": 0})
+                for k in t:
+                    t[k] += d[k]
+        self.grid, self.liveq = grid, liveq
+        res = []
+        pick = {}
+        for src in ("raw", "lo"):
+            tp = fp = fn = 0
+            for h in self.heads:
+                if not any(h in grid[src, th] for th in r["grid_drop"]):
+                    continue
+                def score(th, hs):
+                    t = [grid[src, th].get(x, {"n": 0, "tp": 0, "ep": 0, "det": 0}) for x in hs]
+                    a, b, c_, d_ = (sum(z[k] for z in t) for k in ("tp", "n", "ep", "det"))
+                    return f1(a, b - a, c_ - d_)
+                train = [x for x in self.heads if x != h]
+                best = max(r["grid_drop"], key=lambda th: score(th, train))
+                pick[src, h] = best
+                d = grid[src, best].get(h, {"n": 0, "tp": 0, "ep": 0, "det": 0})
+                tp += d["tp"]
+                fp += d["n"] - d["tp"]
+                fn += d["ep"] - d["det"]
+                res.append({"rule": src, "head": h, "theta": best, "alarms": d["n"], "tp_alarms": d["tp"], "episodes": d["ep"], "detected": d["det"]})
+            res.append({"rule": src, "head": "pooled", "theta": np.nan, "alarms": tp + fp, "tp_alarms": tp, "episodes": sum(x["episodes"] for x in res if x["rule"] == src and x["head"] != "pooled"), "detected": sum(x["detected"] for x in res if x["rule"] == src and x["head"] != "pooled")})
+        d = {"n": 0, "tp": 0, "ep": 0, "det": 0}
+        for h, v in liveq.items():
+            for k in d:
+                d[k] += v[k]
+        res.append({"rule": "live", "head": "pooled", "theta": np.nan, "alarms": d["n"], "tp_alarms": d["tp"], "episodes": d["ep"], "detected": d["det"]})
+        t = pd.DataFrame(res)
+        t["precision"] = t.tp_alarms / t.alarms.clip(lower=1)
+        t["recall"] = t.detected / t.episodes.clip(lower=1)
+        self.pick = pick
+        flt = []
+        valid = lab[lab.valid & ~lab.dropped]
+        for src in ("raw", "lo"):
+            kept = []
+            for _, e in valid.iterrows():
+                th = pick.get((src, e["head"]), np.median(r["grid_drop"]))
+                fr = self.fires(self.series[e.room, src].where(self.cov[e.room]), th, out)
+                t0 = e.ts
+                kept.append(any(t0 + pd.Timedelta(minutes=r["match_min"][0]) <= f <= t0 + pd.Timedelta(minutes=r["match_min"][1]) for f in fr))
+            k = np.array(kept)
+            tr = valid.true.values
+            flt.append({"rule": src, "kept": int(k.sum()), "kept_true": int((k & tr).sum()), "true_total": int(tr.sum()), "precision": float((k & tr).sum() / max(k.sum(), 1)), "recall": float((k & tr).sum() / max(tr.sum(), 1))})
+        flt.append({"rule": "live", "kept": len(valid), "kept_true": int(valid.true.sum()), "true_total": int(valid.true.sum()), "precision": float(valid.true.mean()), "recall": 1.0})
+        return t, pd.DataFrame(flt)
+
+    def part_d(self, lab):
+        c = self.cfg["close"]
+        v = lab[lab.valid & ~lab.dropped & lab.true].copy()
+        v["truth"] = [self.truth.close_minutes(r.room, r.ts.floor("1min")) for r in v.itertuples()]
+        out = self.out_series()
+        res = {}
+        for src in ("raw", "lo"):
+            for rho in c["grid_rebound"]:
+                v[f"{src}_{rho}"] = [rebound_close(self.series[r.room, src].where(self.cov[r.room]), r.ts.ceil("5min"), rho, c["min_min"], c["max_min"]) for r in v.itertuples()]
+        for src in ("raw", "lo"):
+            for n in c["grid_stall"]:
+                v[f"{src}_s{n}"] = [stall_close(self.series[r.room, src].where(self.cov[r.room]), r.ts.ceil("5min"), n, c["min_min"], c["max_min"]) for r in v.itertuples()]
+        rows = []
+        tol = 5.0
+        def stat(name, pred, truth):
+            e = pred - truth
+            return {"rule": name, "n": len(e), "mae_min": float(np.abs(e).mean()), "median_err_min": float(np.median(e)), "early_gt5": float((e < -tol).mean()), "late_gt5": float((e > tol).mean()), "within5": float((np.abs(e) <= tol).mean())}
+        rows.append(stat("timeout20", np.full(len(v), float(c["timeout_min"])), v.truth.values))
+        for kind, grid, pre in (("rebound", c["grid_rebound"], ""), ("stall", c["grid_stall"], "s")):
+            for src in ("raw", "lo"):
+                pred = np.zeros(len(v))
+                for h in self.heads:
+                    m = (v["head"] == h).values
+                    if not m.any():
+                        continue
+                    tr = ~m
+                    best = min(grid, key=lambda g: np.abs(v[f"{src}_{pre}{g}"].values[tr] - v.truth.values[tr]).mean() if tr.any() else 0.0)
+                    pred[m] = v[f"{src}_{pre}{best}"].values[m]
+                rows.append(stat(f"{kind}_" + ("trv" if src == "raw" else "est"), pred, v.truth.values))
+        t = pd.DataFrame(rows)
+        info = {"episodes": len(v), "truth_median_min": float(v.truth.median()), "truth_mean_min": float(v.truth.mean()), "truth_gt20": float((v.truth > c["timeout_min"] + tol).mean()), "truth_censored_at_max": float((v.truth >= c["max_min"]).mean()), "truth_quantiles": v.truth.quantile([0.1, 0.25, 0.5, 0.75, 0.9]).round(1).to_dict()}
+        cl = self.ev[self.ev.kind == "window_close"]
+        op = self.ev[self.ev.kind == "window_open"]
+        ch = {}
+        for room, g in op.groupby("room"):
+            cs = cl[cl.room == room].ts.values
+            n = sum(1 for t0 in g.ts.values if len(cs) and ((t0 - cs[cs <= t0]).max() if (cs <= t0).any() else pd.Timedelta(days=9)) <= pd.Timedelta(minutes=c["reopen_gap_min"]))
+            ch[room] = {"opens": len(g), "within_60min_of_previous_close": int(n)}
+        info["chained_reopens"] = ch
+        info["close_reasons"] = {k: int(x) for k, x in pd.Series([json.loads(d).get("reason") for d in cl.detail]).value_counts().items()}
+        return t, info, v
+
+    def part_c_rooms(self):
+        r = self.cfg["rule"]
+        out = self.out_series()
+        th = {"est_tuned": float(np.median([x for (src, h), x in self.pick.items() if src == "lo"])), "est_0.5": 0.5, "trv_tuned": float(np.median([x for (src, h), x in self.pick.items() if src == "raw"]))}
+        res = {}
+        for room in ("wohnzimmer", "bad"):
+            est = self.room_series(room, "glob")
+            raw = self.room_series(room, "raw")
+            cov = est.notna()
+            days = float(cov.sum() * self.cfg["step_min"] / 1440.0)
+            live = [t for t in self.ev[(self.ev.kind == "window_open") & (self.ev.room == room)].ts if cov.get(t.ceil("5min"), False)]
+            d = {"days": days, "live_alarms": len(live), "live_per_day": len(live) / days}
+            for name, t in th.items():
+                series = raw.where(cov) if name.startswith("trv") else est
+                fr = self.fires(series, t, out)
+                kept = [x for x in live if any(x + pd.Timedelta(minutes=r["match_min"][0]) <= f <= x + pd.Timedelta(minutes=r["match_min"][1]) for f in fr)]
+                d[name] = {"theta": t, "alarms_per_day": len(dedupe(fr, r["refractory_min"])) / days, "live_kept": len(kept), "live_kept_per_day": len(kept) / days}
+            res[room] = d
+        return res
+
+    def part_e(self):
+        w = self.cfg["wohn"]
+        a, b = stamp(w["from"]), stamp(w["to"])
+        sub = self.S[(self.S.room == "wohnzimmer") & (self.S.index >= a) & (self.S.index <= b)]
+        h = int(sub["head"].iloc[0])
+        d = pd.DataFrame({"trv": sub.trv, "est_glob": self.glob[h].reindex(sub.index), "est_loho": self.lo[h].reindex(sub.index), "demand": sub.dem, "ed30": sub.ed30, "setpoint": sub.sp, "outdoor": sub.out})
+        d["diff_glob"] = d.trv - d.est_glob
+        d["diff_loho"] = d.trv - d.est_loho
+        burst = sub.burst_max >= self.cfg["burst"]["demand"]
+        s = {"head": h, "n": len(d), "mean_trv": float(d.trv.mean()), "mean_est_glob": float(d.est_glob.mean()), "mean_est_loho": float(d.est_loho.mean()), "mean_diff_glob": float(d.diff_glob.mean()), "max_diff_glob": float(d.diff_glob.max()), "min_diff_glob": float(d.diff_glob.min()), "mean_diff_loho": float(d.diff_loho.mean()), "max_diff_loho": float(d.diff_loho.max()), "burst_share": float(burst.mean()), "mean_diff_glob_burst": float(d.diff_glob[burst].mean()) if burst.any() else np.nan, "mean_diff_glob_noburst": float(d.diff_glob[~burst].mean()) if (~burst).any() else np.nan}
+        ev = self.ev[(self.ev.room == "wohnzimmer") & (self.ev.ts >= a) & (self.ev.ts <= b) & self.ev.kind.isin(["window_open", "window_close"])][["ts", "kind"]]
+        s["window_events"] = [f"{t:%H:%M} {k}" for t, k in zip(ev.ts, ev.kind)]
+        return s, d[d.index.minute % 30 == 0].round(2)
+
+
+def run(cfg=CONFIG):
+    st = Study(cfg)
+    out = cfg["out"]
+    st.fit_estimates()
+    a = st.part_a()
+    for k in ("room", "head"):
+        a[k].to_csv(out / f"a_{k}.csv", index=False)
+    lab = st.label_events()
+    lab.to_csv(out / "b_labels.csv", index=False)
+    b = st.part_b(lab)
+    b.to_csv(out / "b_summary.csv", index=False)
+    c, flt = st.part_c(lab)
+    c.to_csv(out / "c_standalone.csv", index=False)
+    pd.DataFrame([{"rule": k[0], "theta": k[1], "head": h, **v} for k, g in st.grid.items() for h, v in g.items()]).to_csv(out / "c_grid.csv", index=False)
+    flt.to_csv(out / "c_filter.csv", index=False)
+    crooms = st.part_c_rooms()
+    d, dinfo, dv = st.part_d(lab)
+    d.to_csv(out / "d_close.csv", index=False)
+    dv.to_csv(out / "d_episodes.csv", index=False)
+    e, etab = st.part_e()
+    etab.to_csv(out / "e_wohnzimmer.csv")
+    crit = cfg["crit"]
+    pooled = a["head"][a["head"].group == "all"].set_index("model")
+    res = {"xgb_wins": a["xgb_wins"], "xgb_vs_ridge_mae_gain": a["xgb_vs_ridge_mae_gain"], "crit_pooled_loho": {"mae_gain": float(pooled.loc["ridge", "mae_gain"]), "bias_burst_gain": float(pooled.loc["ridge", "bias_burst_gain"]), "met": bool(pooled.loc["ridge", "mae_gain"] >= crit["mae_gain"] and pooled.loc["ridge", "bias_burst_gain"] >= crit["bias_gain"])}, "c_rooms": crooms, "d": dinfo, "e": e, "thetas": {f"{k[0]}_{k[1]}": v for k, v in st.pick.items()}}
+    (out / "results.json").write_text(json.dumps(res, indent=1, default=str))
+    pd.set_option("display.width", 250)
+    for name, t in (("A room-held-out", a["room"]), ("A head-held-out", a["head"]), ("B", b), ("C standalone", c), ("C filter", flt), ("D", d), ("E", etab)):
+        print(name)
+        print(t.round(3).to_string(index=name == "E"))
+    print(json.dumps(res, indent=1, default=str))
+    return res
+
+
+if __name__ == "__main__":
+    run()
