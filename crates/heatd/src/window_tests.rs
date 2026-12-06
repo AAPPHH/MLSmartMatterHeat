@@ -68,7 +68,7 @@ impl Sim {
     }
 
     fn kinds(&self) -> Vec<&'static str> {
-        self.events.iter().map(|e| e.kind).filter(|k| *k != "window_shadow").collect()
+        self.events.iter().map(|e| e.kind).filter(|k| !k.starts_with("window_shadow")).collect()
     }
 
     fn of(&self, kind: &str) -> Vec<&WinEvent> {
@@ -197,7 +197,7 @@ fn no_bundle_or_disabled_means_no_detection_and_heating_is_unaffected() {
     let mut s = Sim::warm("");
     s.w = Windows::default();
     s.drops([0.3, 0.0, 0.3], 30);
-    assert!(s.events.is_empty() && s.open().is_empty());
+    assert!(s.kinds().is_empty() && s.open().is_empty());
     assert_eq!(s.w.view("wohnzimmer", s.t)["state"], "closed");
     let mut off = Sim::warm("[window]\nenabled = false");
     off.drops([0.3, 0.0, 0.3], 30);
@@ -550,4 +550,64 @@ fn the_alternative_v3_detector_leaves_every_live_event_and_open_room_identical()
     assert!(on_alt > 0);
     assert_eq!(off_events, on_events);
     assert_eq!(off_trace, on_trace);
+}
+
+fn drop1k_events(s: &Sim, state: &str) -> Vec<(String, f64)> {
+    s.of("window_shadow_drop1k").iter().filter(|e| e.detail["state"] == state).map(|e| (e.room.clone(), e.detail["open_minutes"].as_f64().unwrap_or(0.0))).collect()
+}
+
+#[test]
+fn drop1k_opens_on_a_one_kelvin_drop_and_ignores_a_smaller_one() {
+    let mut s = alt_sim("", &[("house", 100.0), ("wohnzimmer", 100.0), ("kueche", 100.0)], &[]);
+    s.drops([0.12, 0.0, 0.0], 12);
+    let view = s.w.view("wohnzimmer", s.t)["shadow_drop1k"].clone();
+    assert_eq!((view["open"].clone(), view["opens"].clone(), view["close_after_min"].clone(), view["scored"].clone()), (json!(true), json!(1), json!(20.0), json!(false)));
+    assert!(view["since_ts"].as_i64().is_some());
+    assert_eq!(drop1k_events(&s, "open").into_iter().map(|e| e.0).collect::<Vec<_>>(), vec!["wohnzimmer"]);
+    let mut small = alt_sim("", &[("house", 100.0), ("wohnzimmer", 100.0), ("kueche", 100.0)], &[]);
+    small.drops([0.08, 0.0, 0.0], 10);
+    assert!(drop1k_events(&small, "open").is_empty());
+    assert_eq!(small.w.view("wohnzimmer", small.t)["shadow_drop1k"]["open"], json!(false));
+}
+
+#[test]
+fn drop1k_closes_after_the_per_room_duration() {
+    let mut s = alt_sim("", &[("house", 100.0), ("wohnzimmer", 100.0), ("kueche", 100.0)], &[]);
+    s.drops([0.12, 0.0, 0.12], 12);
+    for _ in 0..40 {
+        s.minute(&[18.5, 20.0, 18.5]);
+    }
+    let closes = drop1k_events(&s, "close");
+    let minutes = |room: &str| closes.iter().find(|c| c.0 == room).map(|c| c.1).unwrap();
+    assert!((12.0..13.0).contains(&minutes("kueche")) && (20.0..21.0).contains(&minutes("wohnzimmer")), "{closes:?}");
+    assert_eq!(s.w.view("kueche", s.t)["shadow_drop1k"]["open"], json!(false));
+}
+
+#[test]
+fn drop1k_marks_rooms_with_an_air_sensor_as_scored() {
+    let mut s = alt_sim("[[devices]]\nnode = 20\nkind = 'air'\nrole = 'air'\nroom = 'kueche'\n", &[], &[]);
+    s.w.observe_air(&s.c, 20, 0x0402, 2000.0, s.t);
+    assert_eq!((s.w.view("kueche", s.t)["shadow_drop1k"]["scored"].clone(), s.w.view("wohnzimmer", s.t)["shadow_drop1k"]["scored"].clone()), (json!(true), json!(false)));
+}
+
+#[test]
+fn drop1k_never_changes_the_live_window_state() {
+    let run = |extra: &str| {
+        let mut s = alt_sim(extra, &[("house", 3.0)], &[]);
+        for pattern in [[0.3, 0.0, 0.2], [0.0, 0.0, 0.0], [0.0, 0.2, 0.3]] {
+            s.drops(pattern, 10);
+            for _ in 0..70 {
+                s.minute(&[20.0, 20.0, 20.0]);
+            }
+        }
+        let mut views: Vec<_> = ["wohnzimmer", "schlafzimmer", "kueche"].iter().map(|r| s.w.view(r, s.t)).collect();
+        views.iter_mut().for_each(|v| drop(v.as_object_mut().unwrap().remove("shadow_drop1k")));
+        let events: Vec<_> = s.events.iter().filter(|e| e.kind != "window_shadow_drop1k").map(|e| (e.kind, e.room.clone(), e.detail.clone())).collect();
+        (events, views, s.open(), drop1k_events(&s, "open").len())
+    };
+    let (off_events, off_views, off_open, off_n) = run("[window.drop1k]\nenabled = false");
+    let (on_events, on_views, on_open, on_n) = run("");
+    assert!(off_events.iter().any(|e| e.0 == "window_open"));
+    assert_eq!((off_n, on_n > 0), (0, true));
+    assert_eq!((off_events, off_views, off_open), (on_events, on_views, on_open));
 }

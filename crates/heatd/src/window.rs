@@ -18,6 +18,7 @@ const COUPLE_SUPPORT: f64 = 0.5;
 const THERMOSTAT_CLUSTER: u32 = 513;
 pub const DETECTOR: &str = "v3";
 pub const ALT_DETECTOR: &str = "v3_alt";
+const DROP1K_DETECTOR: &str = "drop1k";
 
 pub const LOCAL_TEMPERATURE: &str = "local_temperature";
 pub const PI_HEATING_DEMAND: &str = "pi_heating_demand";
@@ -116,6 +117,14 @@ struct AltV3 {
 }
 
 #[derive(Debug, Default)]
+struct Drop1k {
+    since: Option<i64>,
+    last_open: Option<i64>,
+    opens: u64,
+    close_after_min: f64,
+}
+
+#[derive(Debug, Default)]
 struct RoomWin {
     fusion: Posterior,
     air: AirRoom,
@@ -125,6 +134,7 @@ struct RoomWin {
     shadow_opens: u64,
     shadow_indep: Option<i64>,
     alt: AltV3,
+    drop1k: Drop1k,
     reference: Reference,
     indep_ms: Option<i64>,
     active: Option<Active>,
@@ -736,6 +746,7 @@ impl Windows {
         let supply = self.rooms.values().any(|r| r.supply.is_some());
         let wx = weather(age);
         let scored = self.det.advance(config, now, wx, supply);
+        events.extend(self.drop1k_step(config, now, wx[0]));
         if cfg.shadow.enabled {
             events.extend(self.alt_close(cfg, now));
         }
@@ -836,6 +847,45 @@ impl Windows {
             }
         }
         targets
+    }
+
+    fn drop1k_step(&mut self, config: &Config, now: i64, out_c: f64) -> Vec<WinEvent> {
+        let cfg = &config.window.drop1k;
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        for room in config.rooms.iter().filter(|r| !r.nodes.is_empty()) {
+            let Some(w) = self.rooms.get_mut(&room.name) else { continue };
+            let scored = w.air.latest_temp(now).is_some();
+            let close_after = cfg.close_after_min(&room.name);
+            w.drop1k.close_after_min = close_after;
+            let event = |detail: Value| WinEvent { kind: lake::kind::WINDOW_SHADOW_DROP1K, room: room.name.clone(), detail };
+            if let Some(since) = w.drop1k.since {
+                if now - since >= mins(close_after) {
+                    w.drop1k.since = None;
+                    events.push(event(json!({"room": room.name, "state": "close", "detector": DROP1K_DETECTOR, "scored": scored, "close_after_min": close_after, "open_minutes": (now - since) as f64 / MIN_MS as f64})));
+                }
+                continue;
+            }
+            if w.drop1k.last_open.is_some_and(|t| now - t < mins(cfg.refractory_min)) {
+                continue;
+            }
+            let recent: Vec<f64> = w.samples().into_iter().filter(|s| s.0 >= now - mins(cfg.lookback_min) && s.0 <= now).map(|s| s.1).collect();
+            let (Some(&last), Some(top)) = (recent.last(), recent.iter().copied().reduce(f64::max)) else { continue };
+            if w.at(now, mins(cfg.fresh_min)).is_none() {
+                continue;
+            }
+            let decay = if out_c.is_finite() { cfg.decay_per_h_k * (top - out_c).max(0.0) * cfg.lookback_min / 60.0 } else { 0.0 };
+            let drop = top - last - decay;
+            if drop >= cfg.drop_k {
+                w.drop1k.since = Some(now);
+                w.drop1k.last_open = Some(now);
+                w.drop1k.opens += 1;
+                events.push(event(json!({"room": room.name, "state": "open", "detector": DROP1K_DETECTOR, "scored": scored, "close_after_min": close_after, "drop_k": drop, "lookback_min": cfg.lookback_min})));
+            }
+        }
+        events
     }
 
     fn alt_close(&mut self, cfg: &WindowSection, now: i64) -> Vec<WinEvent> {
@@ -1047,6 +1097,7 @@ impl Windows {
             "fusion": r.fusion.view(a.is_some() || r.shadow.is_some()),
             "shadow": json!({"open": r.shadow.is_some(), "since_ts": r.shadow, "opens": r.shadow_opens}),
             "shadow_v3": json!({"open": r.alt.since.is_some(), "since_ts": r.alt.since, "opens": r.alt.opens}),
+            "shadow_drop1k": json!({"open": r.drop1k.since.is_some(), "since_ts": r.drop1k.since, "opens": r.drop1k.opens, "close_after_min": r.drop1k.close_after_min, "scored": r.air.latest_temp(now).is_some()}),
         })
     }
 

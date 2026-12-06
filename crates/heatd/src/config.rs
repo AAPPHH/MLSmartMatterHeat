@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Weekday};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -370,6 +371,7 @@ pub struct WindowSection {
     pub prompt_max_per_day: usize,
     pub fusion: WindowFusion,
     pub shadow: WindowShadow,
+    pub drop1k: WindowDrop1k,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -377,6 +379,31 @@ pub struct WindowSection {
 pub struct WindowShadow {
     pub enabled: bool,
     pub room_z: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WindowDrop1k {
+    pub enabled: bool,
+    pub drop_k: f64,
+    pub lookback_min: f64,
+    pub decay_per_h_k: f64,
+    pub refractory_min: f64,
+    pub fresh_min: f64,
+    pub close_default_min: f64,
+    pub close_min: BTreeMap<String, f64>,
+}
+
+impl Default for WindowDrop1k {
+    fn default() -> Self {
+        Self { enabled: true, drop_k: 1.0, lookback_min: 20.0, decay_per_h_k: 0.03, refractory_min: 60.0, fresh_min: 5.0, close_default_min: 20.0, close_min: BTreeMap::from([("kueche".to_string(), 12.0), ("schlafzimmer".to_string(), 30.0)]) }
+    }
+}
+
+impl WindowDrop1k {
+    pub fn close_after_min(&self, room: &str) -> f64 {
+        self.close_min.get(room).copied().unwrap_or(self.close_default_min)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -512,6 +539,7 @@ impl Default for WindowSection {
             prompt_max_per_day: 6,
             fusion: WindowFusion::default(),
             shadow: WindowShadow::default(),
+            drop1k: WindowDrop1k::default(),
         }
     }
 }
