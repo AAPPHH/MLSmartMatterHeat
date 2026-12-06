@@ -124,3 +124,22 @@ def test_drop1k_closes_after_the_per_room_duration_and_respects_the_refractory_p
     again.update({k: 18.56 for k in range(13, 25)})
     again.update({25 + k: 18.56 - 0.12 * (k + 1) for k in range(12)})
     assert [e[1] for e in drop1k_run("kueche", again, 60)].count("open") == 1
+
+
+def test_drop1k_does_not_open_on_a_stale_last_sample_even_though_the_drop_would_fire():
+    d = Drop1k(CONFIG, "wohnzimmer")
+    for m in range(30):
+        d.push(m * MIN_MS, 20.0)
+    d.push(30 * MIN_MS, 18.0)
+    assert d.step(40 * MIN_MS, 5.0) is None
+    assert d.step(31 * MIN_MS, 5.0)["state"] == "open"
+
+
+def test_drop1k_does_not_close_while_the_outdoor_temperature_is_missing():
+    d = Drop1k(CONFIG, "kueche")
+    for m in range(30):
+        d.push(m * MIN_MS, 20.0)
+    d.push(30 * MIN_MS, 18.0)
+    assert d.step(30 * MIN_MS, 5.0)["state"] == "open"
+    assert d.step(60 * MIN_MS, float("nan")) is None
+    assert d.step(61 * MIN_MS, 5.0)["state"] == "close"

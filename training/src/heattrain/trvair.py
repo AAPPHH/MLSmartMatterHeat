@@ -96,6 +96,7 @@ class Lake:
         e = e[e.kind.astype(str).str.startswith("window_")].copy()
         e["kind"] = e.kind.astype(str)
         e["room"] = [json.loads(x).get("room") if x else None for x in e.detail]
+        e["detector"] = [json.loads(x).get("detector") if x else None for x in e.detail]
         return e
 
 
@@ -909,9 +910,15 @@ class Drop1kStudy:
                 if not cov[room].get(t5, False) or not any(a - pd.Timedelta(minutes=-m[0]) <= t5 <= b + pd.Timedelta(minutes=m[1]) for a, b in eps):
                     continue
                 rows.append({"room": room, "ts": t, "truth": self.st.truth.close_minutes(room, t.floor("1min"))})
-        return pd.DataFrame(rows)
+        c = self.cfg["close"]
+        d = pd.DataFrame(rows)
+        d["censored"] = (d.truth <= c["min_min"]) | (d.truth >= c["max_min"])
+        return d
 
     def timeout_table(self, dur):
+        return pd.concat([self.timeout_rows(dur, "all"), self.timeout_rows(dur[~dur.censored], "uncensored")], ignore_index=True)
+
+    def timeout_rows(self, dur, variant):
         rows = []
         grid = self.d["timeout_grid"]
         for room in ["pooled"] + self.st.sensor_rooms:
@@ -921,22 +928,26 @@ class Drop1kStudy:
                     continue
                 pred = np.array([self.d["close_min"].get(r, self.d["close_default_min"]) for r in g.room]) if tmo == "live" else np.full(len(g), float(tmo))
                 e = pred - g.truth.values
-                rows.append({"room": room, "timeout": tmo if tmo != "live" else "heatd", "n": len(g), "cost_early_x2": float(np.where(e < 0, -2 * e, e).mean()), "mae_min": float(np.abs(e).mean()), "median_err_min": float(np.median(e)), "early_gt5": float((e < -5).mean()), "late_gt5": float((e > 5).mean()), "within5": float((np.abs(e) <= 5).mean())})
+                rows.append({"variant": variant, "room": room, "timeout": tmo if tmo != "live" else "heatd", "n": len(g), "cost_early_x2": float(np.where(e < 0, -2 * e, e).mean()), "mae_min": float(np.abs(e).mean()), "median_err_min": float(np.median(e)), "early_gt5": float((e < -5).mean()), "late_gt5": float((e > 5).mean()), "within5": float((np.abs(e) <= 5).mean())})
         return pd.DataFrame(rows)
 
-    def verdict(self, tt):
+    def verdict(self, tt, dur):
         d = self.d
         out = {}
+        tt = tt[tt.variant == "uncensored"]
         for room in self.st.sensor_rooms:
             g = tt[(tt.room == room) & (tt.timeout != "heatd")]
             cur = tt[(tt.room == room) & (tt.timeout == "heatd")]
-            if g.empty:
+            dr = dur[dur.room == room]
+            cens = {"episodes": int(len(dr)), "censored_dropped": int(dr.censored.sum()), "at_floor": int((dr.truth <= self.cfg["close"]["min_min"]).sum()), "at_cap": int((dr.truth >= self.cfg["close"]["max_min"]).sum())}
+            if g.empty or int(g.n.iloc[0]) < d["min_episodes"]:
+                out[room] = {**cens, "current": float(d["close_min"].get(room, d["close_default_min"])), "verdict": "unverifiable (truth floored/capped or too few uncensored episodes)"}
                 continue
             best = g.loc[g.cost_early_x2.idxmin()]
             now = float(cur.iloc[0].timeout if False else d["close_min"].get(room, d["close_default_min"]))
             curcost = float(cur.cost_early_x2.iloc[0])
             keep = abs(float(best.timeout) - now) <= d["keep_dist_min"] or curcost <= d["keep_cost_ratio"] * float(best.cost_early_x2)
-            out[room] = {"n": int(best.n), "current": now, "best_by_cost": float(best.timeout), "best_cost": float(best.cost_early_x2), "current_cost": curcost, "best_by_mae": float(g.loc[g.mae_min.idxmin()].timeout), "low_n": bool(best.n < d["min_episodes"]), "verdict": "confirm" if keep else "revise"}
+            out[room] = {"n": int(best.n), "current": now, "best_by_cost": float(best.timeout), "best_cost": float(best.cost_early_x2), "current_cost": curcost, "best_by_mae": float(g.loc[g.mae_min.idxmin()].timeout), **cens, "verdict": "confirm" if keep else "revise"}
         return out
 
 
@@ -958,11 +969,12 @@ def run_drop1k(cfg=CONFIG):
     opens = {r: [from_ms(e["ts"]) for e in x if e["state"] == "open" and from_ms(e["ts"]) >= first] for r, x in ev.items()}
     al5 = {r: [t.ceil("5min") for t in x] for r, x in opens.items()}
     live = {r: [t.ceil("5min") for t in st.ev[(st.ev.kind == "window_open") & (st.ev.room == r)].ts] for r in st.sensor_rooms}
+    ungated = {r: dedupe(live[r] + [t.ceil("5min") for t in st.ev[(st.ev.kind == "window_suppressed") & (st.ev.room == r) & (st.ev.detector == "v3")].ts], cfg["rule"]["refractory_min"]) for r in st.sensor_rooms}
     rule = cfg["rule"]
     out_s = st.out_series()
     grid = {r: dedupe(st.fires(st.series[r, "raw"].where(st.cov[r]), 1.0, out_s), rule["refractory_min"]) for r in st.sensor_rooms}
     tabs = []
-    for name, a in (("drop1k_replica", al5), ("live_v3", live), ("grid_raw_theta1.0", grid)):
+    for name, a in (("drop1k_replica", al5), ("live_v3", live), ("live_v3_plus_suppressed_ungated", ungated), ("grid_raw_theta1.0", grid)):
         t = ds.tally(a, st.cov, idx_full)
         t.insert(0, "rule", name)
         t.insert(1, "set", "parity_cov")
@@ -986,14 +998,15 @@ def run_drop1k(cfg=CONFIG):
     tt = ds.timeout_table(dur)
     tt.to_csv(out / "drop1k_timeouts.csv", index=False)
     pooled = lambda rule, set_: res_t[(res_t.rule == rule) & (res_t.set == set_) & (res_t.room == "pooled")].iloc[0]
-    d1, lv = pooled("drop1k_replica", "parity_cov"), pooled("live_v3", "parity_cov")
+    d1, lv, lu = pooled("drop1k_replica", "parity_cov"), pooled("live_v3", "parity_cov"), pooled("live_v3_plus_suppressed_ungated", "parity_cov")
     gr = c[(c.rule == "raw") & (c["head"] == "pooled")].iloc[0]
     checks = {
         "precision>=%.2f" % cr["precision_min"]: bool(d1.precision >= cr["precision_min"]),
-        "recall>=live": bool(d1.recall >= lv.recall),
+        "recall>=live_gated(opens only; live has rearm/setpoint/away/manual gates, drop1k none)": bool(d1.recall >= lv.recall),
+        "recall>=live_ungated(opens+v3 suppressed, like for like)": bool(d1.recall >= lu.recall),
         "parity_with_grid_raw_tuned<=%.2f" % cr["parity_precision"]: bool(abs(d1.precision - gr.precision) <= cr["parity_precision"]),
     }
-    summary = {"data_end": str(ds.data_end), "drop1k": {"precision": float(d1.precision), "recall": float(d1.recall), "alarms": int(d1.n), "episodes": int(d1.ep)}, "live_v3": {"precision": float(lv.precision), "recall": float(lv.recall)}, "grid_raw_tuned": {"precision": float(gr.precision), "recall": float(gr.recall)}, "criteria": checks, "all_pass": all(checks.values()), "close_verdict": ds.verdict(tt), "durations_n": len(dur)}
+    summary = {"data_end": str(ds.data_end), "drop1k": {"precision": float(d1.precision), "recall": float(d1.recall), "alarms": int(d1.n), "episodes": int(d1.ep)}, "live_v3": {"precision": float(lv.precision), "recall": float(lv.recall)}, "live_v3_ungated": {"precision": float(lu.precision), "recall": float(lu.recall)}, "grid_raw_tuned": {"precision": float(gr.precision), "recall": float(gr.recall)}, "criteria": checks, "all_pass": all(checks.values()), "close_verdict": ds.verdict(tt, dur), "durations_n": len(dur)}
     (out / "drop1k_results.json").write_text(json.dumps(summary, indent=1, default=str))
     pd.set_option("display.width", 250)
     print(res_t.round(3).to_string(index=False))
