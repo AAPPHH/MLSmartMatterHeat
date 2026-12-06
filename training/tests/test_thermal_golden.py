@@ -29,7 +29,7 @@ def flat(v):
 def check(got, want, what):
     g, w = flat(got), flat(want)
     assert len(g) == len(w), what
-    assert max(abs(a - b) for a, b in zip(g, w)) <= TOL, what
+    assert all(abs(a - b) <= TOL for a, b in zip(g, w)), what
 
 
 def terms(h):
