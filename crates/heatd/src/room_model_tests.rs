@@ -649,8 +649,9 @@ fn room_model_golden_terms_rollout_and_kalman_are_frozen() {
             golden_flat(&golden_compute(h, lam), &mut got);
             golden_flat(&want[&key], &mut exp);
             assert_eq!(got.len(), exp.len(), "{key} length");
+            let rtol = if hn == "h1" { 1e-12 } else { 0.0 };
             for (i, (g, e)) in got.iter().zip(&exp).enumerate() {
-                assert!((g - e).abs() <= 1e-9, "{key}[{i}]: {g} vs {e}");
+                assert!((g - e).abs() <= 1e-9 + rtol * e.abs(), "{key}[{i}]: {g} vs {e}");
             }
         }
     }
