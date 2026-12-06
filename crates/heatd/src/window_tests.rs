@@ -198,6 +198,7 @@ fn no_bundle_or_disabled_means_no_detection_and_heating_is_unaffected() {
     s.w = Windows::default();
     s.drops([0.3, 0.0, 0.3], 30);
     assert!(s.kinds().is_empty() && s.open().is_empty());
+    assert!(s.events.iter().all(|e| e.kind == "window_shadow_drop1k"));
     assert_eq!(s.w.view("wohnzimmer", s.t)["state"], "closed");
     let mut off = Sim::warm("[window]\nenabled = false");
     off.drops([0.3, 0.0, 0.3], 30);
@@ -585,9 +586,43 @@ fn drop1k_closes_after_the_per_room_duration() {
 
 #[test]
 fn drop1k_marks_rooms_with_an_air_sensor_as_scored() {
-    let mut s = alt_sim("[[devices]]\nnode = 20\nkind = 'air'\nrole = 'air'\nroom = 'kueche'\n", &[], &[]);
-    s.w.observe_air(&s.c, 20, 0x0402, 2000.0, s.t);
+    let s = alt_sim("[[devices]]\nnode = 20\nkind = 'air'\nrole = 'air'\nroom = 'kueche'\n", &[], &[]);
     assert_eq!((s.w.view("kueche", s.t)["shadow_drop1k"]["scored"].clone(), s.w.view("wohnzimmer", s.t)["shadow_drop1k"]["scored"].clone()), (json!(true), json!(false)));
+}
+
+fn drop1k_opens_after(raw_drop: f64) -> usize {
+    let mut s = alt_sim("", &[("house", 100.0)], &[]);
+    for k in 1..=10 {
+        s.minute(&[20.0 - raw_drop * k as f64 / 10.0, 20.0, 20.0]);
+    }
+    drop1k_events(&s, "open").len()
+}
+
+#[test]
+fn drop1k_threshold_includes_the_outdoor_decay_term() {
+    assert_eq!((drop1k_opens_after(1.10), drop1k_opens_after(1.20)), (0, 1));
+}
+
+#[test]
+fn drop1k_carries_in_the_pre_drop_level_reported_long_before() {
+    let mut s = alt_sim("", &[("house", 100.0)], &[]);
+    s.nodes = vec![5];
+    s.steady = None;
+    for (gap, temp) in [(12, 19.5), (6, 19.0), (6, 18.8)] {
+        for _ in 0..gap - 1 {
+            s.t += MIN;
+            let found = s.w.step(&s.c, s.t, |_| [5.0, 2.0, 0.0]);
+            s.events.extend(found);
+        }
+        s.minute(&[temp]);
+    }
+    assert_eq!(drop1k_events(&s, "open").len(), 1, "{:?}", s.events);
+}
+
+#[test]
+fn drop1k_view_close_after_is_null_before_the_first_step() {
+    let s = Sim::single("");
+    assert_eq!(s.w.view("a", s.t)["shadow_drop1k"]["close_after_min"], json!(null));
 }
 
 #[test]

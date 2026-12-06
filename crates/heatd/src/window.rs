@@ -1,5 +1,6 @@
 use crate::config::{Config, SupplySection, WindowSection};
 use crate::lake::{self, Table};
+use crate::devices::DeviceKind;
 use crate::window_fusion::{thresholds, AirRoom, Chan, Inputs, Posterior, Reference, Signal, Tables};
 use crate::window_model::{Channel, Detector, Scored};
 use arrow::array::{Array, Float64Array, Int64Array, TimestampMicrosecondArray, UInt32Array, UInt64Array};
@@ -19,6 +20,7 @@ const THERMOSTAT_CLUSTER: u32 = 513;
 pub const DETECTOR: &str = "v3";
 pub const ALT_DETECTOR: &str = "v3_alt";
 const DROP1K_DETECTOR: &str = "drop1k";
+const DROP1K_CARRY_MIN: f64 = 90.0;
 
 pub const LOCAL_TEMPERATURE: &str = "local_temperature";
 pub const PI_HEATING_DEMAND: &str = "pi_heating_demand";
@@ -121,7 +123,8 @@ struct Drop1k {
     since: Option<i64>,
     last_open: Option<i64>,
     opens: u64,
-    close_after_min: f64,
+    close_after_min: Option<f64>,
+    scored: bool,
 }
 
 #[derive(Debug, Default)]
@@ -851,15 +854,16 @@ impl Windows {
 
     fn drop1k_step(&mut self, config: &Config, now: i64, out_c: f64) -> Vec<WinEvent> {
         let cfg = &config.window.drop1k;
-        if !cfg.enabled {
+        if !cfg.enabled || !out_c.is_finite() {
             return Vec::new();
         }
         let mut events = Vec::new();
         for room in config.rooms.iter().filter(|r| !r.nodes.is_empty()) {
             let Some(w) = self.rooms.get_mut(&room.name) else { continue };
-            let scored = w.air.latest_temp(now).is_some();
+            let scored = config.devices.iter().any(|d| d.kind == DeviceKind::Air && d.room.as_deref() == Some(room.name.as_str()));
             let close_after = cfg.close_after_min(&room.name);
-            w.drop1k.close_after_min = close_after;
+            w.drop1k.close_after_min = Some(close_after);
+            w.drop1k.scored = scored;
             let event = |detail: Value| WinEvent { kind: lake::kind::WINDOW_SHADOW_DROP1K, room: room.name.clone(), detail };
             if let Some(since) = w.drop1k.since {
                 if now - since >= mins(close_after) {
@@ -868,15 +872,15 @@ impl Windows {
                 }
                 continue;
             }
-            if w.drop1k.last_open.is_some_and(|t| now - t < mins(cfg.refractory_min)) {
+            if w.drop1k.last_open.is_some_and(|t| now - t <= mins(cfg.refractory_min)) {
                 continue;
             }
-            let recent: Vec<f64> = w.samples().into_iter().filter(|s| s.0 >= now - mins(cfg.lookback_min) && s.0 <= now).map(|s| s.1).collect();
+            let recent: Vec<f64> = w.within(now - mins(cfg.lookback_min), now, mins(DROP1K_CARRY_MIN)).into_iter().map(|s| s.1).collect();
             let (Some(&last), Some(top)) = (recent.last(), recent.iter().copied().reduce(f64::max)) else { continue };
             if w.at(now, mins(cfg.fresh_min)).is_none() {
                 continue;
             }
-            let decay = if out_c.is_finite() { cfg.decay_per_h_k * (top - out_c).max(0.0) * cfg.lookback_min / 60.0 } else { 0.0 };
+            let decay = cfg.decay_per_h_k * (top - out_c).max(0.0) * cfg.lookback_min / 60.0;
             let drop = top - last - decay;
             if drop >= cfg.drop_k {
                 w.drop1k.since = Some(now);
@@ -1097,7 +1101,7 @@ impl Windows {
             "fusion": r.fusion.view(a.is_some() || r.shadow.is_some()),
             "shadow": json!({"open": r.shadow.is_some(), "since_ts": r.shadow, "opens": r.shadow_opens}),
             "shadow_v3": json!({"open": r.alt.since.is_some(), "since_ts": r.alt.since, "opens": r.alt.opens}),
-            "shadow_drop1k": json!({"open": r.drop1k.since.is_some(), "since_ts": r.drop1k.since, "opens": r.drop1k.opens, "close_after_min": r.drop1k.close_after_min, "scored": r.air.latest_temp(now).is_some()}),
+            "shadow_drop1k": json!({"open": r.drop1k.since.is_some(), "since_ts": r.drop1k.since, "opens": r.drop1k.opens, "close_after_min": r.drop1k.close_after_min, "scored": r.drop1k.scored}),
         })
     }
 

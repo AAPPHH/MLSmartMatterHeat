@@ -179,8 +179,8 @@ fresh_min = 5.0
 close_default_min = 20.0
 
 [window.drop1k.close_min]
-room_a = 12.0
-room_b = 30.0
+kueche = 12.0
+schlafzimmer = 30.0
 
 [window.fusion]
 enabled = false

@@ -381,6 +381,8 @@ pub struct WindowShadow {
     pub room_z: Option<f64>,
 }
 
+const DROP1K_ROOM_CLOSE_MIN: [(&str, f64); 2] = [("kueche", 12.0), ("schlafzimmer", 30.0)];
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct WindowDrop1k {
@@ -396,13 +398,13 @@ pub struct WindowDrop1k {
 
 impl Default for WindowDrop1k {
     fn default() -> Self {
-        Self { enabled: true, drop_k: 1.0, lookback_min: 20.0, decay_per_h_k: 0.03, refractory_min: 60.0, fresh_min: 5.0, close_default_min: 20.0, close_min: BTreeMap::from([("kueche".to_string(), 12.0), ("schlafzimmer".to_string(), 30.0)]) }
+        Self { enabled: true, drop_k: 1.0, lookback_min: 20.0, decay_per_h_k: 0.03, refractory_min: 60.0, fresh_min: 5.0, close_default_min: 20.0, close_min: BTreeMap::new() }
     }
 }
 
 impl WindowDrop1k {
     pub fn close_after_min(&self, room: &str) -> f64 {
-        self.close_min.get(room).copied().unwrap_or(self.close_default_min)
+        self.close_min.get(room).copied().or_else(|| DROP1K_ROOM_CLOSE_MIN.iter().find(|d| d.0 == room).map(|d| d.1)).unwrap_or(self.close_default_min)
     }
 }
 
@@ -925,6 +927,15 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:8080");
         assert!(!config.rooms.is_empty());
         assert_eq!(config.room_of_node(config.rooms[0].nodes[0]).unwrap().name, config.rooms[0].name);
+    }
+
+    #[test]
+    fn drop1k_close_durations_merge_over_the_room_defaults() {
+        let example = Config::parse(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../heatd.example.toml")).unwrap()).unwrap();
+        let sets = [Config::parse("").unwrap(), example, Config::parse("[window.drop1k.close_min]
+bad = 7.0").unwrap()];
+        let got: Vec<[f64; 4]> = sets.iter().map(|c| ["kueche", "schlafzimmer", "wohnzimmer", "bad"].map(|r| c.window.drop1k.close_after_min(r))).collect();
+        assert_eq!(got, vec![[12.0, 30.0, 20.0, 20.0], [12.0, 30.0, 20.0, 20.0], [12.0, 30.0, 20.0, 7.0]]);
     }
 
     #[test]
