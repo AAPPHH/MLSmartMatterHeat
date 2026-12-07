@@ -32,3 +32,5 @@ wear/keystore.properties
 /paa/
 /inventory/
 /deploy/netguard/netguard.env
+tmp/
+.claude/worktrees/
