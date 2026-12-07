@@ -860,7 +860,7 @@ impl Windows {
         let mut events = Vec::new();
         for room in config.rooms.iter().filter(|r| !r.nodes.is_empty()) {
             let Some(w) = self.rooms.get_mut(&room.name) else { continue };
-            let scored = config.devices.iter().any(|d| d.kind == DeviceKind::Air && d.room.as_deref() == Some(room.name.as_str()));
+            let scored = config.devices.iter().any(|d| matches!(d.kind, DeviceKind::Air | DeviceKind::Climate) && d.room.as_deref() == Some(room.name.as_str()));
             let close_after = cfg.close_after_min(&room.name);
             w.drop1k.close_after_min = Some(close_after);
             w.drop1k.scored = scored;

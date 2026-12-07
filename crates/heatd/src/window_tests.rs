@@ -586,8 +586,9 @@ fn drop1k_closes_after_the_per_room_duration() {
 
 #[test]
 fn drop1k_marks_rooms_with_an_air_sensor_as_scored() {
-    let s = alt_sim("[[devices]]\nnode = 20\nkind = 'air'\nrole = 'air'\nroom = 'kueche'\n", &[], &[]);
-    assert_eq!((s.w.view("kueche", s.t)["shadow_drop1k"]["scored"].clone(), s.w.view("wohnzimmer", s.t)["shadow_drop1k"]["scored"].clone()), (json!(true), json!(false)));
+    let s = alt_sim("[[devices]]\nnode = 20\nkind = 'air'\nrole = 'air'\nroom = 'kueche'\n[[devices]]\nnode = 21\nkind = 'climate'\nrole = 'sink'\nroom = 'schlafzimmer'\n", &[], &[]);
+    let scored = |room: &str| s.w.view(room, s.t)["shadow_drop1k"]["scored"].clone();
+    assert_eq!((scored("kueche"), scored("schlafzimmer"), scored("wohnzimmer")), (json!(true), json!(true), json!(false)));
 }
 
 fn drop1k_opens_after(raw_drop: f64) -> usize {
