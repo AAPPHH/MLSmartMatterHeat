@@ -39,6 +39,7 @@ CONFIG = {
     "close": {"max_min": 90, "min_min": 10, "grid_rebound": [0.05, 0.1, 0.15, 0.2, 0.3, 0.5], "grid_stall": [5, 10, 15, 20, 30], "truth_rebound": 0.1, "timeout_min": 20, "grid_timeout": [5, 10, 15, 20, 30, 45, 60], "reopen_gap_min": 60},
     "drop1k": {"drop_k": 1.0, "lookback_min": 20.0, "carry_min": 90.0, "decay_per_h_k": 0.03, "refractory_min": 60.0, "fresh_min": 5.0, "close_default_min": 20.0, "close_min": {"kueche": 12.0, "schlafzimmer": 30.0}, "weather_max_age_min": 180.0, "temp_valid": [0.0, 45.0], "timeout_grid": [5, 10, 15, 20, 25, 30, 35, 40, 45], "min_episodes": 10, "keep_cost_ratio": 1.1, "keep_dist_min": 5.0, "criteria": {"precision_min": 0.70, "parity_precision": 0.05}},
     "wohn": {"from": "2026-12-06T05:00", "to": "2026-12-06T09:30"},
+    "shadow": {"from": "2026-12-06T20:04", "parity_min": 5, "criteria": {"min_episodes": 10, "parity": 0.90, "precision_min": 0.70, "fa_per_room_day_max": 0.2}},
 }
 
 
@@ -1016,6 +1017,50 @@ def run_drop1k(cfg=CONFIG):
     return summary
 
 
+def run_shadow(cfg=CONFIG):
+    out, sh = cfg["out"], cfg["shadow"]
+    cr = sh["criteria"]
+    pre = f"PRE-REGISTERED 2026-12-09 (before any shadow data was scored): live drop1k shadow vs live v3, sensor rooms pooled, from {sh['from']} UTC to data end, truth = own air sensor coverage. (0) >= {cr['min_episodes']} truth episodes pooled, else inconclusive; (1) parity: >= {cr['parity']} of live drop1k opens (all rooms) have a replica open within {sh['parity_min']} min and vice versa; (2) precision >= {cr['precision_min']}; (3) recall >= live v3 ungated recall (opens + v3 suppressed); (4) false alarms per room-day <= {cr['fa_per_room_day_max']} (user go-live bar)."
+    (out / "shadow_criteria.txt").write_text(pre)
+    print(pre)
+    st = Study(cfg)
+    ds = Drop1kStudy(st)
+    t0, t_end = stamp(sh["from"]), pd.Timestamp(ds.data_end).floor("5min")
+    idx = pd.date_range(t0.ceil("5min"), t_end, freq=f"{cfg['step_min']}min")
+    ev = st.ev_all[st.ev_all.ts >= t0]
+    det = [json.loads(x) for x in ev.detail]
+    sh_ev = ev.assign(state=[d.get("state") for d in det], drop=[d.get("drop_k") for d in det])
+    live_d1 = {r: list(sh_ev[(sh_ev.kind == "window_shadow_drop1k") & (sh_ev.state == "open") & (sh_ev.room == r)].ts) for r in cfg["map_before"]}
+    rep = {r: [from_ms(e["ts"]) for e in ds.replay(r, to_ms([t0])[0], to_ms([t_end])[0]) if e["state"] == "open"] for r in cfg["map_before"]}
+    tol = pd.Timedelta(minutes=sh["parity_min"])
+    hit = lambda a, b: sum(any(abs(x - y) <= tol for y in b) for x in a)
+    n_live, n_rep = sum(map(len, live_d1.values())), sum(map(len, rep.values()))
+    par = {"live_opens": n_live, "replica_opens": n_rep, "live_matched": sum(hit(live_d1[r], rep[r]) for r in rep),"replica_matched": sum(hit(rep[r], live_d1[r]) for r in rep)}
+    par["ok"] = bool(par["live_matched"] >= cr["parity"] * max(n_live, 1) and par["replica_matched"] >= cr["parity"] * max(n_rep, 1))
+    cov = {r: ds.own_cov(r, idx) for r in st.sensor_rooms}
+    c5 = lambda xs: [pd.Timestamp(t).ceil("5min") for t in xs]
+    v3 = {r: c5(ev[(ev.kind == "window_open") & (ev.room == r)].ts) for r in st.sensor_rooms}
+    ung = {r: dedupe(v3[r] + c5(ev[(ev.kind == "window_suppressed") & (ev.room == r) & (ev.detector == "v3")].ts), cfg["rule"]["refractory_min"]) for r in st.sensor_rooms}
+    tabs = []
+    for name, a in (("drop1k_live", {r: c5(live_d1[r]) for r in st.sensor_rooms}), ("drop1k_replica", {r: c5(rep[r]) for r in st.sensor_rooms}), ("live_v3", v3), ("live_v3_ungated", ung)):
+        t = ds.tally(a, cov, idx)
+        t.insert(0, "rule", name)
+        t["fa_per_room_day"] = (t.n - t.tp) / t.days.clip(lower=1e-9)
+        tabs.append(t)
+    res = pd.concat(tabs, ignore_index=True)
+    res.to_csv(out / "shadow_tally.csv", index=False)
+    p = lambda rule: res[(res.rule == rule) & (res.room == "pooled")].iloc[0]
+    d1, lu = p("drop1k_live"), p("live_v3_ungated")
+    enough = bool(d1.ep >= cr["min_episodes"])
+    checks = {"parity": par["ok"], "precision": bool(d1.precision >= cr["precision_min"]), "recall_vs_v3_ungated": bool(d1.recall >= lu.recall), "fa_per_room_day": bool(d1.fa_per_room_day <= cr["fa_per_room_day_max"])}
+    summary = {"from": str(t0), "data_end": str(t_end), "days": float((t_end - t0) / pd.Timedelta(days=1)), "episodes": int(d1.ep), "parity": par, "criteria": checks, "verdict": ("pass" if all(checks.values()) else "fail") if enough else "inconclusive"}
+    (out / "shadow_results.json").write_text(json.dumps(summary, indent=1, default=str))
+    pd.set_option("display.width", 250)
+    print(res.round(3).to_string(index=False))
+    print(json.dumps(summary, indent=1, default=str))
+    return summary
+
+
 def run(cfg=CONFIG):
     st = Study(cfg)
     out = cfg["out"]
@@ -1049,4 +1094,4 @@ def run(cfg=CONFIG):
 
 
 if __name__ == "__main__":
-    run_drop1k() if sys.argv[1:] == ["drop1k"] else run()
+    {"drop1k": run_drop1k, "shadow": run_shadow}.get(sys.argv[1] if sys.argv[1:] else "", run)()
