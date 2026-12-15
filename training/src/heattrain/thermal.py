@@ -53,11 +53,7 @@ def load_raw(directory, exclude):
         cols = {n: w.column(n).to_pylist() for n in ("kind", "temp_c", "wind_ms", "radiation_wm2")}
         ts, iss = epoch(w.column("ts").to_pylist()), epoch(w.column("issued_ts").to_pylist())
         weather = [(ts[i], cols["kind"][i], iss[i], cols["temp_c"][i], cols["wind_ms"][i], cols["radiation_wm2"][i]) for i in range(w.num_rows)]
-    m = read_arrows(directory, "meta")
-    meta = []
-    if m is not None:
-        meta = list(zip(m.column("key").to_pylist(), m.column("value").to_pylist(), epoch(m.column("valid_from").to_pylist())))
-    return reports, weather, meta
+    return reports, weather
 
 
 def load_parquet(root, exclude):
@@ -72,8 +68,7 @@ def load_parquet(root, exclude):
     skip = ",".join(f"'{x}'" for x in exclude) or "''"
     reports = q("attribute_reports", f"SELECT epoch(ts), node, attribute, coalesce(v_f64, v_i64)::DOUBLE FROM {{src}} WHERE cluster={HEATING_CLUSTER} AND attribute IN ({TEMP},{DEMAND},{SETPOINT},{MODE}) AND coalesce(v_f64, v_i64) IS NOT NULL AND source::VARCHAR NOT IN ({skip})")
     weather = q("weather", "SELECT epoch(ts), kind::VARCHAR, epoch(issued_ts), temp_c, wind_ms, radiation_wm2 FROM {src}")
-    meta = q("meta", "SELECT key::VARCHAR, value, epoch(valid_from) FROM {src}")
-    return [(float(a), int(b), int(c), float(d)) for a, b, c, d in reports], weather, meta
+    return [(float(a), int(b), int(c), float(d)) for a, b, c, d in reports], weather
 
 
 def merge_rows(*parts):
@@ -120,7 +115,19 @@ def load_lake(path, exclude=("legacy",)):
     if (p / "parquet").is_dir():
         parts.append(load_parquet(p, exclude))
     parts.append(load_raw(p, exclude))
-    return tuple(merge_rows(*(x[i] for x in parts)) for i in range(3))
+    return tuple(merge_rows(*(x[i] for x in parts)) for i in range(2)) + (load_meta(p),)
+
+
+def load_meta(path):
+    p = Path(path)
+    rows = []
+    base = p / "parquet" / "meta"
+    if base.is_dir() and any(base.rglob("part.parquet")):
+        rows += duckdb.connect().execute(f"SELECT key::VARCHAR, value, epoch(valid_from) FROM read_parquet('{base.as_posix()}/**/part.parquet', hive_partitioning=false, union_by_name=true)").fetchall()
+    m = read_arrows(p, "meta")
+    if m is not None:
+        rows += list(zip(m.column("key").to_pylist(), m.column("value").to_pylist(), epoch(m.column("valid_from").to_pylist())))
+    return merge_rows(rows)
 
 
 def load_devices(path):
@@ -178,6 +185,141 @@ def latest_meta(meta):
         except (TypeError, ValueError):
             pass
     return out
+
+
+REMAP = {"pre_min": 30, "pad_min": 180}
+
+
+@dataclass
+class Track:
+    name: str
+    room: str
+    node: int
+    pieces: list
+
+
+class RoomMap:
+    def __init__(self, periods, devices=(), remap=None):
+        r = remap or REMAP
+        self.starts = np.array([-np.inf] + [t for t, _ in periods[1:]], float)
+        self.maps = [m for _, m in periods]
+        self.dev_starts = np.array([-np.inf] + [t for t, _ in devices[1:]], float)
+        self.devs = [d for _, d in devices]
+        self.swaps = [float(t) for t, a, b in zip(self.starts[1:], self.maps, self.maps[1:]) if a != b]
+        self.gaps = [(s - r["pre_min"] * 60.0, s + r["pad_min"] * 60.0) for s in self.swaps]
+        self.rooms = list(dict.fromkeys(k for m in self.maps for k in m))
+
+    @classmethod
+    def from_meta(cls, meta, fallback=None, cfg=None):
+        rows = {"rooms": [], "devices": []}
+        for k, v, vf in meta:
+            if k in rows:
+                try:
+                    rows[k].append((0.0 if vf is None or vf != vf else float(vf), json.loads(v)))
+                except (TypeError, ValueError):
+                    continue
+        periods = [(t, {r["name"]: [int(n) for n in r.get("nodes", [])] for r in v}) for t, v in sorted(rows["rooms"], key=lambda x: x[0])]
+        if not periods:
+            periods = [(-np.inf, {r: [int(x) for x in (n if isinstance(n, (list, tuple)) else [n])] for r, n in (fallback or {}).items()})]
+        devices = [(t, {int(d["node"]): d for d in v if d.get("node") is not None}) for t, v in sorted(rows["devices"], key=lambda x: x[0])]
+        return cls(periods, devices, (cfg or {}).get("remap"))
+
+    @classmethod
+    def from_conf(cls, conf, meta=(), cfg=None):
+        dev = [] if any(k == "devices" for k, _, _ in meta) else [("devices", json.dumps(conf.get("devices", [])), 0.0)]
+        return cls.from_meta(list(meta) + dev, {r["name"]: r.get("nodes", []) for r in conf.get("rooms", [])}, cfg)
+
+    @classmethod
+    def load(cls, path, fallback=None, cfg=None):
+        return cls.from_meta(load_meta(path), fallback, cfg)
+
+    def period(self, t):
+        return np.clip(np.searchsorted(self.starts, np.asarray(t, float), side="right") - 1, 0, None)
+
+    def current(self):
+        return {r: list(n) for r, n in self.maps[-1].items()}
+
+    def nodes_of(self, room, t=None):
+        return list(self.maps[-1 if t is None else int(self.period(t))].get(room, []))
+
+    def node(self, room):
+        n = self.nodes_of(room)
+        return n[0] if n else None
+
+    def room_of(self, node, t):
+        names = np.array([next((r for r, ns in m.items() if node in ns), None) for m in self.maps], dtype=object)
+        return names[self.period(t)]
+
+    def node_at(self, room, t, slot=0):
+        ids = np.array([m[room][slot] if len(m.get(room, [])) > slot else -1 for m in self.maps])
+        return ids[self.period(t)]
+
+    def segment(self, t):
+        return np.searchsorted(np.array(self.swaps, float), np.asarray(t, float), side="right")
+
+    def keep(self, t):
+        t = np.asarray(t, float)
+        bad = np.zeros(t.shape, bool)
+        for a, b in self.gaps:
+            bad |= (t >= a) & (t <= b)
+        return ~bad
+
+    def fresh(self, times, grid):
+        if len(times) == 0 or not self.swaps:
+            return np.ones(len(grid), bool)
+        idx = np.searchsorted(times, grid, side="right") - 1
+        return (idx < 0) | (self.segment(times[np.clip(idx, 0, None)]) == self.segment(grid))
+
+    def pieces(self, room, slot=0):
+        out = []
+        for a, b, m in zip(self.starts, list(self.starts[1:]) + [np.inf], self.maps):
+            ns = m.get(room, [])
+            if len(ns) <= slot:
+                continue
+            if out and out[-1][2] == ns[slot] and out[-1][1] == a:
+                out[-1] = (out[-1][0], b, ns[slot])
+            else:
+                out.append((a, b, ns[slot]))
+        return out
+
+    def tracks(self, nodes):
+        out, used = [], set()
+        for room in self.rooms:
+            k = max(len(m.get(room, [])) for m in self.maps)
+            cur = self.nodes_of(room)
+            for i in range(k):
+                pcs = [p for p in self.pieces(room, i) if p[2] in nodes]
+                if pcs:
+                    node = cur[i] if i < len(cur) else pcs[-1][2]
+                    out.append(Track(room if k == 1 else f"{room}_{node}", room, node, pcs))
+                    used |= {p[2] for p in pcs}
+        out += [Track(f"node{n}", f"node{n}", n, [(-np.inf, np.inf, n)]) for n in nodes if n not in used]
+        return sorted(out, key=lambda x: (x.node, x.name))
+
+    def stitch(self, series, attr, pieces):
+        parts = [(t[(t >= a) & (t < b)], v[(t >= a) & (t < b)]) for a, b, n in pieces if (n, attr) in series for t, v in [series[(n, attr)]]]
+        if not parts:
+            return None
+        t, v = np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+        k = self.keep(t)
+        return t[k], v[k]
+
+    def devices(self):
+        return list(self.devs[-1].values()) if self.devs else []
+
+    def device_room(self, node, t):
+        if not self.devs:
+            return np.full(np.shape(t), None, dtype=object)
+        names = np.array([(d.get(node) or {}).get("room") for d in self.devs], dtype=object)
+        return names[np.clip(np.searchsorted(self.dev_starts, np.asarray(t, float), side="right") - 1, 0, None)]
+
+    def device_rooms(self, nodes, t):
+        nodes, out = np.asarray(nodes), np.full(len(t), None, dtype=object)
+        t = np.asarray(t, float)
+        for n in np.unique(nodes):
+            m = nodes == n
+            out[m] = self.device_room(int(n), t[m])
+        return out
 
 
 def interp(t, v, grid):
@@ -291,31 +433,28 @@ def build_rooms(reports, weather, meta, cfg, events=(), devices=()):
         series.setdefault((node, attr), []).append((ts, v))
     series = {k: tuple(np.array(x) for x in zip(*sorted(v))) for k, v in series.items()}
     m = latest_meta(meta)
-    node_room = {}
-    room_nodes = {}
-    for r in m.get("rooms", []):
-        room_nodes[r["name"]] = list(r.get("nodes", []))
-        for n in r.get("nodes", []):
-            node_room[n] = r["name"]
-    dev_room = {d["node"]: d["room"] for d in m.get("devices", []) if d.get("room") is not None}
+    rm = RoomMap.from_meta(meta, cfg.get("nodes"), cfg)
     links = m.get("links") or [{"a": a, "b": b, "kind": "wall"} for a, b in m.get("adjacency", [])]
-    nodes = sorted({n for n, a in series if a == TEMP})
+    tracks = rm.tracks(sorted({n for n, a in series if a == TEMP}))
+    rs = {(tr.name, a): s for tr in tracks for a in (TEMP, DEMAND, SETPOINT, MODE) for s in [rm.stitch(series, a, tr.pieces)] if s is not None and len(s[0])}
+    by_room = {}
+    for tr in tracks:
+        by_room.setdefault(tr.room, []).append(tr)
+    droom = rm.device_rooms([r[1] for r in devices], [r[0] for r in devices]) if devices else None
     dt = cfg["dt_s"]
     out, skipped = [], {}
-    outages = outage_intervals(reports, events, cfg)
-    for node in nodes:
-        t, v = series[(node, TEMP)]
+    outages = outage_intervals(reports, events, cfg) + rm.gaps
+    for tr in tracks:
+        room, base_room, node = tr.name, tr.room, tr.node
+        t, v = rs.get((room, TEMP), (np.zeros(0), np.zeros(0)))
         v = v / 100.0
         ok = (v > cfg["temp_valid"][0]) & (v < cfg["temp_valid"][1])
         t, v = t[ok], v[ok]
-        room = base_room = node_room.get(node, f"node{node}")
-        if len(room_nodes.get(room, [])) > 1:
-            room = f"{room}_{node}"
         if len(t) < 3 or (t[-1] - t[0]) / 3600 < cfg["min_hours"]:
             skipped[room] = "too little temperature data"
             continue
         grid = np.arange(t[0], t[-1] + 1e-6, dt)
-        dem = series.get((node, DEMAND))
+        dem = rs.get((room, DEMAND))
         if dem is None:
             skipped[room] = "no valve demand data"
             continue
@@ -324,11 +463,11 @@ def build_rooms(reports, weather, meta, cfg, events=(), devices=()):
         if not good.any():
             skipped[room] = "no valid valve demand"
             continue
-        u = np.clip(ffill_at(dem[0][good], dem[1][good], grid) / 100.0, 0, 1)
-        if (node, MODE) in series:
-            mt, mv = series[(node, MODE)]
-            u = np.where((mt[0] <= grid) & (ffill_at(mt, mv, grid) == 0), 0.0, u)
-        sp = ffill_at(*series[(node, SETPOINT)], grid) / 100.0 if (node, SETPOINT) in series else np.full(len(grid), np.nan)
+        u = np.where(rm.fresh(dem[0][good], grid), np.clip(ffill_at(dem[0][good], dem[1][good], grid) / 100.0, 0, 1), 0.0)
+        if (room, MODE) in rs:
+            mt, mv = rs[(room, MODE)]
+            u = np.where((mt[0] <= grid) & (ffill_at(mt, mv, grid) == 0) & rm.fresh(mt, grid), 0.0, u)
+        sp = np.where(rm.fresh(rs[(room, SETPOINT)][0], grid), ffill_at(*rs[(room, SETPOINT)], grid) / 100.0, np.nan) if (room, SETPOINT) in rs else np.full(len(grid), np.nan)
         y = np.full(len(grid), np.nan)
         idx = np.clip(np.rint((t - grid[0]) / dt).astype(int), 0, len(grid) - 1)
         y[idx] = v
@@ -342,21 +481,22 @@ def build_rooms(reports, weather, meta, cfg, events=(), devices=()):
         nbn = {}
         for l in links:
             for here, there in ((l["a"], l["b"]), (l["b"], l["a"])):
-                if here != node_room.get(node):
+                if here != base_room:
                     continue
-                for nn in room_nodes.get(there, []):
-                    if (nn, TEMP) not in series or nn == node:
+                for nt_ in by_room.get(there, []):
+                    if (nt_.name, TEMP) not in rs or nt_.name == room:
                         continue
-                    nt, nv = series[(nn, TEMP)]
+                    nt, nv = rs[(nt_.name, TEMP)]
                     ni = ffill_finite(nt, nv / 100.0, grid)
-                    nbn.setdefault(l.get("kind", "wall"), []).append(nn)
+                    nbn.setdefault(l.get("kind", "wall"), []).append(nt_.node)
                     cnt, tot = nb.setdefault(l.get("kind", "wall"), (np.zeros(len(grid)), np.zeros(len(grid))))
                     cnt += 1
                     tot += ni
         d = RoomData(room, node, float(grid[0]), float(dt), y, interp(t, v, grid), u, sp, tout, wind, rad, night_mask(grid, cfg), nb,
                      {"base_room": base_room, "n_invalid_demand": n_invalid, "n_temp_reports": int(len(t)), "n_demand_reports": int(good.sum()), "start": float(grid[0]), "end": float(grid[-1]), "n_masked": int(bad.sum()), "neighbour_nodes": nbn}, bad, yv)
         if devices:
-            d.ext = device_ext(devices, {n for n, r in dev_room.items() if r == base_room}, grid, bad, cfg)
+            mine = [devices[i] for i in np.flatnonzero(droom == base_room)]
+            d.ext = device_ext(mine, {r[1] for r in mine}, grid, bad, cfg)
         out.append(d)
     return out, skipped
 

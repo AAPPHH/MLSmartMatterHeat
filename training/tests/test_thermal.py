@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from heattrain.__main__ import CONFIG
-from heattrain.thermal import RoomData, ThermalModel, build_rooms, fit_room, night_mask, thermal
+from heattrain.thermal import DEMAND, DEV_TEMP, SETPOINT, TEMP, RoomData, RoomMap, ThermalModel, build_rooms, fit_room, night_mask, thermal
 
 CFG = copy.deepcopy(CONFIG["thermal"])
 TRUE = {"a1": 8.0, "a2": 2.0, "b1": 0.6, "b2": 0.5, "b3": 0.04, "b4": 0.3, "w": 0.7, "ts": 55.0, "ts_night": 55.0}
@@ -118,3 +118,70 @@ def test_real_data_smoke(tmp_path):
     for d in docs:
         j = json.loads((out / f"{d['room']}.json").read_text())
         assert j["params"] and j["span"] and "warnings" in j and "bounds" in j
+
+
+REMAPS = [T0 + 2 * 86400, T0 + 4 * 86400]
+MAPS = [{"A": [1], "B": [2]}, {"A": [2], "B": [1]}, {"A": [3], "B": [1]}]
+
+
+def remap_meta():
+    rooms = [("rooms", json.dumps([{"name": r, "nodes": n} for r, n in m.items()]), t) for m, t in zip(MAPS, [T0 - 86400] + REMAPS)]
+    return rooms + [("devices", json.dumps([{"node": 12, "kind": "air", "room": r}]), t) for r, t in (("A", T0 - 86400), ("B", REMAPS[0]))]
+
+
+def remap_lake(days=6):
+    t = T0 + np.arange(0, days * 86400, 300.0)
+    reports = [(x, n, a, v) for n in (1, 2, 3) for a, v in ((TEMP, 1000.0 + 100 * n), (DEMAND, 10.0 * n), (SETPOINT, 2000.0)) for x in t]
+    weather = [(x, "obs", x, 5.0, 2.0, 0.0) for x in T0 + np.arange(-3600, days * 86400 + 3600, 3600.0)]
+    return reports, weather, [(x, 12, DEV_TEMP, 2000.0) for x in t]
+
+
+def grid_of(d):
+    tt = d.t0 + np.arange(d.n) * d.dt
+    pad = np.zeros(d.n, bool)
+    for s in REMAPS:
+        pad |= (tt >= s - 1800) & (tt <= s + 10800)
+    return tt, np.searchsorted(REMAPS, tt, side="right"), pad
+
+
+def test_room_map_is_time_aware_and_vectorised():
+    rm = RoomMap.from_meta(remap_meta())
+    t = np.array([T0, REMAPS[0] + 1, REMAPS[1] + 1])
+    assert rm.swaps == REMAPS and rm.current() == MAPS[-1] and rm.node("A") == 3
+    assert list(rm.room_of(1, t)) == ["A", "B", "B"] and list(rm.room_of(3, t)) == [None, None, "A"]
+    assert rm.nodes_of("B", T0) == [2] and list(rm.node_at("A", t)) == [1, 2, 3]
+    assert list(rm.device_room(12, t)) == ["A", "B", "B"] and rm.devices()[0]["room"] == "B"
+    assert not rm.keep(REMAPS[0] - 1700) and not rm.keep(REMAPS[0] + 10700) and rm.keep(REMAPS[0] + 11000) and rm.keep(REMAPS[0] - 1900)
+
+
+def test_room_series_follow_the_node_of_each_period_and_drop_the_remap_pad():
+    reports, weather, dev = remap_lake()
+    rooms, _ = build_rooms(reports, weather, remap_meta(), CFG, devices=dev)
+    d = {x.room: x for x in rooms}
+    assert set(d) == {"A", "B"}
+    for room, nodes in (("A", [1, 2, 3]), ("B", [2, 1, 1])):
+        x = d[room]
+        tt, per, pad = grid_of(x)
+        for p, n in enumerate(nodes):
+            m = (per == p) & ~pad
+            assert np.nanmin(x.y[m]) == np.nanmax(x.y[m]) == 10.0 + n
+            assert np.median(x.u[m]) == pytest.approx(0.1 * n)
+        assert np.isnan(x.y[pad]).all() and x.bad[pad].all()
+    air = lambda room: np.isfinite(d[room].ext["ya"][0]) if d[room].ext["ya"] else np.zeros(d[room].n, bool)
+    assert air("A")[grid_of(d["A"])[0] < REMAPS[0]].any() and not air("A")[grid_of(d["A"])[0] >= REMAPS[0]].any()
+    assert not air("B")[grid_of(d["B"])[0] < REMAPS[0]].any() and air("B")[grid_of(d["B"])[0] >= REMAPS[0]].any()
+
+
+def test_room_data_carries_the_current_node_and_neighbours():
+    reports, weather, _ = remap_lake(days=5)
+    meta = remap_meta() + [("links", json.dumps([{"a": "A", "b": "B", "kind": "wall"}]), T0)]
+    d = {x.room: x for x in build_rooms(reports, weather, meta, CFG)[0]}
+    assert d["A"].node == 3 and d["B"].node == 1
+    assert d["A"].info["neighbour_nodes"] == {"wall": [1]} and d["B"].info["neighbour_nodes"] == {"wall": [3]}
+
+
+def test_lake_without_room_meta_falls_back_to_the_config_mapping():
+    reports, weather, _ = remap_lake(days=1)
+    d = {x.room: x for x in build_rooms(reports, weather, [], dict(CFG, nodes={"A": 1, "B": 2}))[0]}
+    assert set(d) == {"A", "B", "node3"} and d["A"].node == 1 and np.nanmax(d["A"].y) == np.nanmin(d["A"].y) == 11.0 and not d["A"].bad[1:-1].any()
+    assert {x.room for x in build_rooms(reports, weather, [], CFG)[0]} == {"node1", "node2", "node3"}
