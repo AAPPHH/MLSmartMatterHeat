@@ -8,18 +8,16 @@ import numpy as np
 import pandas as pd
 import pyarrow.ipc as ipc
 from scipy.signal import lfilter
+from heattrain.thermal import RoomMap
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = {
     "raw": ROOT / "data" / "offline" / "raw",
     "out": ROOT / "data" / "offline" / "trvair",
-    "swaps": ["2026-12-05T07:29", "2026-12-05T07:41"],
-    "swap_pad_min": 30,
+    "nodes": None,
+    "remap": {"pre_min": 30, "pad_min": 180},
     "warm_min": 240,
-    "map_before": {"wohnzimmer": 5, "schlafzimmer": 6, "bad": 7, "kueche": 8},
-    "map_mid": {"wohnzimmer": 5, "schlafzimmer": 7, "bad": 6, "kueche": 8},
-    "map_after": {"wohnzimmer": 8, "schlafzimmer": 7, "bad": 6, "kueche": 5},
-    "sensors": {"kueche": 11, "schlafzimmer": 12},
+    "sensor_kinds": ["air", "climate"],
     "truth_from": "2026-11-09T19:30",
     "events_from": "2026-11-24T00:00",
     "step_min": 5,
@@ -45,6 +43,10 @@ CONFIG = {
 
 def stamp(text):
     return pd.Timestamp(text, tz="UTC")
+
+
+def secs(index):
+    return np.asarray((pd.DatetimeIndex(index) - pd.Timestamp(0, tz="UTC")).total_seconds())
 
 
 def read_arrows(path):
@@ -84,9 +86,15 @@ class Lake:
         a = self.table("attribute_reports", ["ts", "node", "cluster", "attribute", "v_i64", "v_f64"])
         return a[a.cluster == 513]
 
-    def readings(self):
+    def readings(self, nodes):
         d = self.table("device_readings", ["ts", "node", "cluster", "attribute", "value"])
-        return d[(d.attribute == 0) & d.cluster.isin([1026, 1029, 1037]) & d.node.isin(self.cfg["sensors"].values())]
+        return d[(d.attribute == 0) & d.cluster.isin([1026, 1029, 1037]) & d.node.isin(nodes)]
+
+    def meta(self):
+        if not glob.glob(str(self.cfg["raw"] / "meta" / "*.arrows")):
+            return []
+        m = self.table("meta", ["key", "value", "valid_from"])
+        return [(k, v, t.timestamp()) for k, v, t in zip(m.key.astype(str), m.value, m.valid_from)]
 
     def weather(self):
         w = self.table("weather", ["ts", "kind", "temp_c"])
@@ -195,27 +203,25 @@ class Plant:
     def __init__(self, cfg, lake=None):
         self.cfg = cfg
         self.lake = lake or Lake(cfg)
-        self.swaps = [stamp(s) for s in cfg["swaps"]]
-
-    def mapping(self, t):
-        c = self.cfg
-        return c["map_before"] if t < self.swaps[0] else c["map_mid"] if t < self.swaps[1] else c["map_after"]
+        self.rm = RoomMap.from_meta(self.lake.meta(), cfg["nodes"], cfg)
+        self.swaps = [pd.Timestamp(x, unit="s", tz="UTC") for x in self.rm.swaps]
+        self.heads = sorted({n for m in self.rm.maps for ns in m.values() for n in ns})
+        self.rooms = [r for r in self.rm.rooms if self.rm.nodes_of(r)]
+        sens = [d for dv in self.rm.devs for d in dv.values() if d.get("kind") in cfg["sensor_kinds"] and d.get("room")]
+        self.sensors, self.sensor_rooms = sorted({d["node"] for d in sens}), sorted({d["room"] for d in sens})
 
     def head_of(self, room, t):
-        return self.mapping(t)[room]
+        return self.rm.nodes_of(room, secs([t])[0])[0]
 
     def dropped(self, index):
-        pad = pd.Timedelta(minutes=self.cfg["swap_pad_min"])
-        bad = np.zeros(len(index), bool)
-        for s in self.swaps:
-            bad |= (index >= s - pad) & (index <= s + pad)
-        return bad
+        return ~self.rm.keep(secs(index))
 
     def sensor_series(self, index):
-        d = self.lake.readings()
+        d = self.lake.readings(self.sensors)
+        d = d.assign(room=self.rm.device_rooms(d.node.values, secs(d.ts)))
         out = {}
-        for room, node in self.cfg["sensors"].items():
-            g = d[d.node == node]
+        for room in self.sensor_rooms:
+            g = d[d.room == room]
             cols = {}
             for name, cl, k in (("temp", 1026, 100.0), ("rh", 1029, 100.0), ("co2", 1037, 1.0)):
                 x = g[g.cluster == cl]
@@ -235,7 +241,7 @@ class Plant:
         sens = self.sensor_series(idx)
         out = _ffill(wx, idx, 180.0).ffill().bfill().values
         frames = {}
-        for head in sorted(c["map_before"].values()):
+        for head in self.heads:
             g = a[a.node == head]
             def one(attr, scale):
                 x = g[g.attribute == attr]
@@ -257,9 +263,7 @@ class Plant:
         return frames
 
     def rooms_for(self, head, idx):
-        c = self.cfg
-        inv = [{h: r for r, h in c[k].items()}[head] for k in ("map_before", "map_mid", "map_after")]
-        return np.where(idx < self.swaps[0], inv[0], np.where(idx < self.swaps[1], inv[1], inv[2]))
+        return self.rm.room_of(head, secs(idx))
 
     def air(self, room, kind, index, how="mean"):
         s = self.sens.get(room, {}).get(kind)
@@ -276,7 +280,7 @@ class Plant:
         for head, df in self.frames.items():
             d = df[df.index.minute % step == 0].copy()
             d["air"] = np.nan
-            for room in c["sensors"]:
+            for room in self.sensor_rooms:
                 m = d.room == room
                 if m.any():
                     d.loc[m, "air"] = self.air(room, "temp", d.index[m]).values
@@ -319,7 +323,7 @@ class Estimator:
         key = s.room.values if scheme == "room" else s["head"].values
         out = {n: np.full(len(s), np.nan) for n in self.models()}
         for g in np.unique(key[ok]):
-            test, train = ok & (key == g), ok & (key != g) & (s.room.isin(list(self.cfg["sensors"])).values)
+            test, train = ok & (key == g), ok & (key != g)
             for n in out:
                 out[n][test] = self.estimate(self.fit(s, train, n), s[test])
         out["raw"] = s.trv.values
@@ -549,9 +553,9 @@ class Study:
         self.bad = excluded_by_windows(self.S, self.ev_all, cfg)
         self.est = Estimator(cfg)
         self.truth = Truth(self.plant)
-        self.heads = sorted(cfg["map_before"].values())
+        self.heads = self.plant.heads
         self.full_index = pd.date_range(stamp(cfg["events_from"]), self.S.index.max(), freq=f"{cfg['step_min']}min")
-        self.sensor_rooms = list(cfg["sensors"])
+        self.sensor_rooms = self.plant.sensor_rooms
 
     def fit_estimates(self):
         S, E = self.S, self.est
@@ -833,7 +837,7 @@ class Drop1kStudy:
         v = np.where(a.v_i64.notna(), a.v_i64, a.v_f64) / 100.0
         lo, hi = self.d["temp_valid"]
         a = a.assign(v=v)
-        a = a[(a.v >= lo) & (a.v <= hi) & a.node.isin(list(st.cfg["map_before"].values()))]
+        a = a[(a.v >= lo) & (a.v <= hi) & a.node.isin(st.plant.heads)]
         self.raw = a
         self.data_end = a.ts.max()
         w = st.lake.weather()
@@ -1030,8 +1034,8 @@ def run_shadow(cfg=CONFIG):
     ev = st.ev_all[st.ev_all.ts >= t0]
     det = [json.loads(x) for x in ev.detail]
     sh_ev = ev.assign(state=[d.get("state") for d in det], drop=[d.get("drop_k") for d in det])
-    live_d1 = {r: list(sh_ev[(sh_ev.kind == "window_shadow_drop1k") & (sh_ev.state == "open") & (sh_ev.room == r)].ts) for r in cfg["map_before"]}
-    rep = {r: [from_ms(e["ts"]) for e in ds.replay(r, to_ms([t0])[0], to_ms([t_end])[0]) if e["state"] == "open"] for r in cfg["map_before"]}
+    live_d1 = {r: list(sh_ev[(sh_ev.kind == "window_shadow_drop1k") & (sh_ev.state == "open") & (sh_ev.room == r)].ts) for r in st.plant.rooms}
+    rep = {r: [from_ms(e["ts"]) for e in ds.replay(r, to_ms([t0])[0], to_ms([t_end])[0]) if e["state"] == "open"] for r in st.plant.rooms}
     tol = pd.Timedelta(minutes=sh["parity_min"])
     hit = lambda a, b: sum(any(abs(x - y) <= tol for y in b) for x in a)
     n_live, n_rep = sum(map(len, live_d1.values())), sum(map(len, rep.values()))
