@@ -22,9 +22,9 @@ CONFIG = {
     "tz": "Europe/Berlin",
     "steps": ["frame", "ladder", "cooldown", "heatup"],
     "frame": {
-        "rooms": {5: "wohnzimmer", 6: "schlafzimmer", 7: "bad", 8: "kueche"}, "step": "5min", "stale_min": 30,
+        "nodes": None, "remap": {"pre_min": 30, "pad_min": 180}, "step": "5min", "stale_min": 30,
         "frozen": {5: ("2026-12-01 19:14", "2026-12-02 20:30")}, "frost_sp": 800, "demand_max": 100,
-        "air_node": 12, "air_room": "schlafzimmer", "air": {1037: "co2", 1029: "rh", 1026: "air_temp"},
+        "air_node": 12, "air": {1037: "co2", 1029: "rh", 1026: "air_temp"},
         "min_clean_h": 20, "weather_obs": ("obs", "observed", "observation"),
     },
     "ladder": {
@@ -85,10 +85,12 @@ class Frame:
     def __init__(self, cfg=CONFIG):
         self.cfg, self.c = cfg, cfg["frame"]
         self.lake = Lake(cfg["raw"])
+        m = self.lake.table("meta")
+        self.rm = TH.RoomMap.from_meta([(k, v, t.timestamp()) for k, v, t in zip(m.key.astype(str), m.value, m.valid_from)] if len(m) else [], self.c["nodes"], self.c)
 
     def reports(self):
         r = self.lake.table("attribute_reports", ["ts", "node", "cluster", "attribute", "v_i64", "v_f64"])
-        r = r[(r.cluster == 513) & r.node.isin(self.c["rooms"])].copy()
+        r = r[(r.cluster == 513)].copy()
         r["v"] = r.v_i64.astype(float).where(r.v_i64.notna(), r.v_f64)
         return r.drop_duplicates(["ts", "node", "attribute", "v"]).sort_values("ts")
 
@@ -146,41 +148,52 @@ class Frame:
         t0, t1 = r.ts.min().ceil(c["step"]), r.ts.max().floor(c["step"])
         idx = pd.date_range(t0, t1, freq=c["step"], tz="UTC")
         wg = w.reindex(w.index.union(idx)).interpolate("time", limit=24).reindex(idx)
-        frames = []
-        for node, room in c["rooms"].items():
-            f, age = pd.DataFrame(index=idx), pd.DataFrame(index=idx)
-            for a, name in ((0, "temp"), (8, "demand"), (18, "setpoint")):
-                s = r[(r.node == node) & (r.attribute == a)].drop_duplicates("ts", keep="last").set_index("ts").v
-                s = s / 100.0 if a != 8 else s
-                f[name] = s.reindex(s.index.union(idx)).ffill().reindex(idx)
-                last = pd.Series(s.index, index=s.index).reindex(s.index.union(idx)).ffill().reindex(idx)
-                age[name] = (idx.to_series() - last).dt.total_seconds() / 60
-            f = f.join(wg)
-            frost = f.setpoint.round(2) == c["frost_sp"] / 100.0
-            f["window_open"] = self.mark(idx, self.spans(ev, node, "window_open", "window_close"), t1) | frost.values
-            f["supply_off"] = self.mark(idx, self.spans(ev, node, "supply", None), t1)
-            bad_demand = f.demand > c["demand_max"]
-            stale = (age.temp > c["stale_min"]) | f.temp.isna()
-            fz = np.zeros(len(idx), bool)
-            if node in c["frozen"]:
-                a, b = (pd.Timestamp(x, tz=self.cfg["tz"]).tz_convert("UTC") for x in c["frozen"][node])
-                fz = (idx >= a) & (idx <= b)
-            f["fault"] = bad_demand.values | stale.values | fz
-            f["fault_frozen"], f["fault_demand"], f["fault_stale"] = fz, bad_demand.values, stale.values
-            f["demand"] = f.demand.where(~bad_demand)
+        frames, sec = [], idx.as_unit("ns").asi8 / 1e9
+        keep, air_room = self.rm.keep(sec), self.rm.device_room(c["air_node"], sec)
+        nf = {}
+        for tr in self.rm.tracks(sorted(r[r.attribute == 0].node.unique().tolist())):
+            parts = [nf.setdefault(n, self.node_frame(r, wg, ev, idx, t1, n))[(sec >= a) & (sec < b)] for a, b, n in tr.pieces]
+            f = pd.concat(parts).reindex(idx)
+            for k in ("window_open", "supply_off", "fault_frozen", "fault_demand", "fault_stale"):
+                f[k] = f[k].fillna(False).astype(bool)
+            f["fault"] = f.fault.fillna(True).astype(bool) | ~keep
             for n in ("co2", "rh", "air_temp"):
                 f[n] = np.nan
-            if room == c["air_room"]:
-                for n, s in air.items():
-                    s = s[~s.index.duplicated()]
-                    f[n] = s.reindex(s.index.union(idx)).ffill(limit=12).reindex(idx)
-            f["room"] = room
+            here = air_room == tr.room
+            for n, s in air.items():
+                s = s[~s.index.duplicated()]
+                f.loc[here, n] = s.reindex(s.index.union(idx)).ffill(limit=12).reindex(idx)[here]
+            f["room"] = tr.name
             f.index.name = "ts"
             frames.append(f.reset_index())
         df = pd.concat(frames, ignore_index=True)
         df["supply_house"] = df.groupby("ts").supply_off.transform("max")
         df["room"] = df.room.astype("category")
         return df
+
+    def node_frame(self, r, wg, ev, idx, t1, node):
+        c = self.c
+        f, age = pd.DataFrame(index=idx), pd.DataFrame(index=idx)
+        for a, name in ((0, "temp"), (8, "demand"), (18, "setpoint")):
+            s = r[(r.node == node) & (r.attribute == a)].drop_duplicates("ts", keep="last").set_index("ts").v
+            s = s / 100.0 if a != 8 else s
+            f[name] = s.reindex(s.index.union(idx)).ffill().reindex(idx)
+            last = pd.Series(s.index, index=s.index).reindex(s.index.union(idx)).ffill().reindex(idx)
+            age[name] = (idx.to_series() - last).dt.total_seconds() / 60
+        f = f.join(wg)
+        frost = f.setpoint.round(2) == c["frost_sp"] / 100.0
+        f["window_open"] = self.mark(idx, self.spans(ev, node, "window_open", "window_close"), t1) | frost.values
+        f["supply_off"] = self.mark(idx, self.spans(ev, node, "supply", None), t1)
+        bad_demand = f.demand > c["demand_max"]
+        stale = (age.temp > c["stale_min"]) | f.temp.isna()
+        fz = np.zeros(len(idx), bool)
+        if node in c["frozen"]:
+            a, b = (pd.Timestamp(x, tz=self.cfg["tz"]).tz_convert("UTC") for x in c["frozen"][node])
+            fz = (idx >= a) & (idx <= b)
+        f["fault"] = bad_demand.values | stale.values | fz
+        f["fault_frozen"], f["fault_demand"], f["fault_stale"] = fz, bad_demand.values, stale.values
+        f["demand"] = f.demand.where(~bad_demand)
+        return f
 
     def clean_days(self, df):
         df = df.copy()

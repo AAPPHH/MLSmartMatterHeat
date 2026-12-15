@@ -475,7 +475,7 @@ class Dosing:
 class BoostLearn:
     def __init__(self, config, lake):
         wcfg = dict(config["window"])
-        self.cfg = dict(config["boost"], nodes=wcfg["nodes"])
+        self.cfg = dict(config["boost"])
         wcfg["lake"] = lake
         self.grid = Grid.load(lake, wcfg)
         self.cycles = boost_cycles(lake, self.grid, self.cfg)
@@ -492,7 +492,7 @@ class BoostLearn:
         rooms = {}
         for r, f in self.post.room.items():
             s = self.post.samples(f, c["n_samples"], rng)
-            rooms[r] = {"node": c["nodes"][r], "a": round(f["a"], 6), "delta": round(f["delta"], 4), "sigma": round(f["sigma"], 4), "windows": f["n_win"], "pulses": f["n_pulse"], "pi": self.eps.closure[r], "peak_sigma_k": cal["sigma"][r],
+            rooms[r] = {"node": self.grid.rm.node(r), "a": round(f["a"], 6), "delta": round(f["delta"], 4), "sigma": round(f["sigma"], 4), "windows": f["n_win"], "pulses": f["n_pulse"], "pi": self.eps.closure[r], "peak_sigma_k": cal["sigma"][r],
                         "theta": f["theta"].round(5).tolist(), "cov": f["cov"].round(6).tolist(), "samples": s.round(5).tolist()}
         return {"version": version, "kind": "boost_learn", "seed": c["seed"], "horizon_min": c["horizon_min"], "ramp_tau_min": c["ramp_tau_min"], "dead_zone": c["dead_zone"], "pulse_cap_min": c["pulse_cap_min"], "open_gap_merge_min": c["merge_gap_min"], "kernel": {"shape": c["kernel_shape"], "len_min": c["kernel_len_min"]},
                 "dose": {"min_min": c["dose_min"], "max_min": c["dose_max"], "step_min": c["dose_step"]}, "boost_setpoint_c": c["boost_setpoint"], "abort_c": c["abort_c"], "raise_budget_per_room_hour": 1,

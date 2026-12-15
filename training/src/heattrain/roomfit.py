@@ -13,7 +13,7 @@ from heattrain.roombatch import BatchHouse, Grid, Inputs, REC_KEYS, abs_hum_np, 
 from heattrain.roomimm import PEAK_MARGIN, RoomPar, norm_cdf
 from heattrain.roomobs import ema_kw, evidence_blocks
 from heattrain.roompcnn import FEATURES, Pcnn, feature_matrix
-from heattrain.thermal import build_rooms, epoch, fit, latest_meta, load_devices, load_events, load_lake, raw_batches, read_arrows
+from heattrain.thermal import RoomMap, build_rooms, epoch, fit, load_devices, load_events, load_lake, raw_batches, read_arrows
 
 ROOM_KEYS = ("a1", "a2", "b1", "b2", "b3", "b4", "w", "ts", "ts_night", "tau_v")
 
@@ -637,7 +637,7 @@ def local_clock(times, tz):
 
 def role_plugs(meta, roles):
     out = {}
-    for d in latest_meta(meta).get("devices", []):
+    for d in RoomMap.from_meta(meta).devices():
         if d.get("role") in roles and d.get("room"):
             out.setdefault(d["room"], []).append(d["node"])
     return out

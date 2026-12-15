@@ -31,7 +31,7 @@ CONFIG = {
         "timezone": "Europe/Berlin", "dt_s": 60.0, "night_hours": [22, 5], "min_night_steps": 120, "temp_valid": [0.0, 45.0],
         "min_hours": 3.0, "exclude_sources": ["legacy"], "holdout_frac": 0.25, "min_holdout_hours": 3.0, "horizon_min": 30, "origin_stride": 5,
         "noise_r": 0.15, "q_r": 0.5, "q_a": 0.05, "p0": 1.0, "prior_sigma": 3.0, "max_nfev": 60, "mc_samples": 8, "mc_seed": 0, "std_max": 1.0, "rc2_margin": 1.02,
-        "outage": {"silence_min": 30, "restart_pad_min": 5, "stale_s": 3600.0}, "device_stale_s": 900.0,
+        "outage": {"silence_min": 30, "restart_pad_min": 5, "stale_s": 3600.0}, "device_stale_s": 900.0, "remap": {"pre_min": 30, "pad_min": 180},
         "min_valve_std": 0.03, "gain_err_max": 5.0, "valve_gain_default": 0.5, "valve_gain_bounds": [0.05, 2.0],
         "params": {"a1": [6.0, 0.05, 40.0], "a2": [2.0, 0.05, 30.0], "b1": [1.0, 0.02, 30.0], "b2": [0.15, 0.005, 3.0], "b3": [0.03, 1e-4, 1.0],
                    "b4": [0.01, 1e-4, 0.5], "w": [0.7, 0.05, 0.99], "ts": [50.0, 25.0, 75.0], "ts_night": [45.0, 20.0, 75.0], "c": [0.2, 1e-3, 5.0]},
@@ -76,7 +76,7 @@ CONFIG = {
     },
     "window": {
         "lake": "data/lake",
-        "rooms": ["wohnzimmer", "schlafzimmer", "bad", "kueche"], "nodes": {"wohnzimmer": 5, "schlafzimmer": 6, "bad": 7, "kueche": 8},
+        "rooms": ["wohnzimmer", "schlafzimmer", "bad", "kueche"], "remap": {"pre_min": 30, "pad_min": 180},
         "utc_offset_min": 60, "valid": {"temp": [0.0, 45.0], "valve": [0.0, 100.0]}, "ffill_min": {"temp": 10, "valve": 30, "setpoint": 360}, "weather_max_age_min": 180,
         "open_valve_pct": 10.0, "v1_open_cap_min": 40, "frost_max_c": 8.5, "frost_cap_min": 360,
         "v1_like_min": 10, "floor": {"window_min": 180, "settled_min": 20, "ground": ["wohnzimmer", "kueche", "bad"]},

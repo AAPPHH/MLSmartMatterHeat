@@ -4,6 +4,7 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np
+from heattrain.thermal import RoomMap
 
 CONFIG = {
     "airwin": {
@@ -266,8 +267,8 @@ class DumpAir:
     def __init__(self, dump):
         dump = Path(dump)
         conf = tomllib.loads((dump / "config.toml").read_text())
-        self.room_of_air = {d["node"]: d.get("room") for d in conf.get("devices", []) if d.get("room")}
-        self.room_of_trv = {n: r["name"] for r in conf["rooms"] for n in r.get("nodes", [])}
+        self.rm = RoomMap.from_conf(conf, [tuple(m) for m in json.loads((dump / "meta.json").read_text())] if (dump / "meta.json").is_file() else [])
+        self.air_rooms = sorted({d["room"] for d in self.rm.devices() if d.get("room")})
         self.air = {}
         for r in read_csv(dump / "air.csv"):
             self.air.setdefault((int(r["node"]), int(r["cluster"])), []).append((int(r["ms"]), float(r["value"])))
@@ -282,17 +283,17 @@ class DumpAir:
 
     def series(self, room, cluster):
         for (node, cl), pts in self.air.items():
-            if cl == cluster and self.room_of_air.get(node) == room:
+            if cl == cluster:
                 a = np.array(pts)
-                return a[:, 0], a[:, 1]
+                a = a[self.rm.device_room(node, a[:, 0] / 1000.0) == room]
+                if len(a):
+                    return a[:, 0], a[:, 1]
         return None
 
     def trv_series(self, room, attr):
-        for (node, at), pts in self.trv.items():
-            if at == attr and self.room_of_trv.get(node) == room:
-                a = np.array(pts)
-                return a[:, 0], a[:, 1]
-        return None
+        series = {(node, at): (np.array(pts)[:, 0] / 1000.0, np.array(pts)[:, 1]) for (node, at), pts in self.trv.items() if at == attr}
+        s = self.rm.stitch(series, attr, self.rm.pieces(room))
+        return (np.rint(s[0] * 1000.0), s[1]) if s is not None and len(s[0]) else None
 
     def episode_fit(self, cfg, room, a, b):
         end = min(b, a + cfg["fit_min"] * MIN_MS)
@@ -428,7 +429,7 @@ def physics_fit(config, dump, spans, trace=None, pos=None):
             out["lambda_open"][room] = round(float(np.median(hi)), 3)
         if lo:
             out["lambda_kipp"][room] = round(float(np.median(lo)), 3)
-    coupled = [c for c in (d.coupling(cfg, r) for r in sorted(set(d.room_of_air.values()))) if c]
+    coupled = [c for c in (d.coupling(cfg, r) for r in d.air_rooms) if c]
     if coupled:
         out["trv_beta"] = round(float(np.mean([c[0] for c in coupled])), 4)
         out["valve_gain_k_min"] = round(float(np.mean([c[1] for c in coupled])), 5)

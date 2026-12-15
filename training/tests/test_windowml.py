@@ -7,6 +7,7 @@ import pyarrow.ipc as ipc
 import pytest
 from heattrain import windowml
 from heattrain.__main__ import CONFIG
+from heattrain.thermal import RoomMap
 from heattrain.windowml import Approach, Evaluator, Grid, PhysicsResidual, RoomEvaluator, StreamScorer, V1Like, UnheatedFloor, XgbResidual, budget_threshold, dilate, episodes, evaluate, evaluate_room, floor_dist, last_step, parity_csv, peak_last, rank_key, room_channels, since_open, since_true, stream_run, utc, valve_reaction, window_bundle, ground_truth_windows
 
 CFG = copy.deepcopy(CONFIG["window"])
@@ -454,3 +455,26 @@ def test_ground_truth_file_drives_the_export_gate_and_rooms_outside_the_grid_are
     (tmp_path / "ground_truth" / "windows.jsonl").write_text(json.dumps(rows[-1]) + "\n")
     with pytest.raises(SystemExit):
         window_bundle({"window": cfg}, tmp_path, tmp_path / "m", version="v2")
+
+
+def room_rows(*maps):
+    return [("rooms", json.dumps([{"name": r, "nodes": [n]} for r, n in m.items()]), t) for t, m in maps]
+
+
+def test_loader_stitches_rooms_across_a_remap_and_drops_the_pad(lake):
+    rows = room_rows((T0 - 3600, {"wohnzimmer": 5, "bad": 7}), (T0 + 15 * 60, {"wohnzimmer": 7, "bad": 5}))
+    write(lake, "meta", [[r[0] for r in rows], [r[1] for r in rows], [datetime.fromtimestamp(r[2], timezone.utc) for r in rows]], pa.schema([("key", pa.string()), ("value", pa.string()), ("valid_from", pa.timestamp("us", "UTC"))]))
+    g = Grid.load(lake, dict(CFG, nodes=None, remap={"pre_min": 1, "pad_min": 2}))
+    w, b = g.room["wohnzimmer"], g.room["bad"]
+    assert w["temp"][0] == 20.0 and w["temp"][10] == 20.0 and w["temp"][30] == 21.0 and b["temp"][0] == 21.0 and b["temp"][30] == 19.5
+    assert w["valve"][2] == 50.0 and np.isnan(w["valve"][14:31]).all() and b["valve"][30] == 0.0
+    assert np.isnan(w["setpoint"][14:31]).all() and g.rm.node("wohnzimmer") == 7
+
+
+def test_export_writes_the_current_node_of_each_room_after_remaps(tmp_path, monkeypatch):
+    g, cfg = phys_grid()
+    g.rm = RoomMap.from_meta(room_rows((1.0, {"wohnzimmer": 5, "bad": 7, "schlafzimmer": 6}), (2.0, {"wohnzimmer": 8, "bad": 6, "schlafzimmer": 7}), (3.0, {"wohnzimmer": 6, "bad": 8, "schlafzimmer": 7})), cfg["nodes"], cfg)
+    monkeypatch.setattr(Grid, "load", classmethod(lambda cls, lake, c: g))
+    monkeypatch.setattr(windowml, "evaluate_room", lambda grid, cls, c: fake_room_result(True))
+    _, bundle, _, _, _ = window_bundle({"window": cfg}, "x", tmp_path, version="v1")
+    assert {r: b["node"] for r, b in bundle["rooms"].items()} == {"wohnzimmer": 6, "bad": 8, "schlafzimmer": 7}

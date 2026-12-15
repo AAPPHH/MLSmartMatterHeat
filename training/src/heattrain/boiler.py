@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import numpy as np
 from scipy.optimize import curve_fit
-from heattrain.thermal import DEMAND, SETPOINT, TEMP, ffill_at, interp, latest_meta, load_lake, read_arrows, weather_grid
+from heattrain.thermal import DEMAND, SETPOINT, TEMP, RoomMap, ffill_at, interp, load_lake, read_arrows, weather_grid
 
 
 @dataclass
@@ -69,12 +69,14 @@ class Boiler:
         for ts, node, attr, v in reports:
             series.setdefault((node, attr), []).append((ts, v))
         series = {k: tuple(np.array(x) for x in zip(*sorted(v))) for k, v in series.items()}
-        names = {n: r["name"] for r in latest_meta(meta).get("rooms", []) for n in r.get("nodes", [])}
+        self.rm = RoomMap.from_meta(meta, cfg.get("nodes"), cfg)
         nodes = sorted({n for n, a in series if a == TEMP})
         times = np.concatenate([series[(n, TEMP)][0] for n in nodes])
+        tracks = self.rm.tracks(nodes)
+        rs = {(tr.name, a): s for tr in tracks for a in (TEMP, DEMAND, SETPOINT) for s in [self.rm.stitch(series, a, tr.pieces)] if s is not None and len(s[0])}
         self.grid = np.arange(np.floor(times.min() / 60) * 60, times.max() + 1e-6, cfg["dt_s"])
         self.tout = weather_grid(weather, self.grid)[0]
-        self.rooms = [self.room(n, names.get(n, f"node{n}"), series) for n in nodes if (n, DEMAND) in series]
+        self.rooms = [self.room(tr.node, tr.name, rs) for tr in tracks if (tr.name, DEMAND) in rs and (tr.name, TEMP) in rs]
         self.day, self.mod = self.local(self.grid)
         self.night_id = self.local(self.grid - 43200.0)[0]
         h = self.mod // 60
@@ -82,7 +84,7 @@ class Boiler:
 
     def room(self, node, name, series):
         c, g = self.cfg, self.grid
-        t, v = series[(node, TEMP)]
+        t, v = series[(name, TEMP)]
         v = v / 100.0
         ok = (v > c["temp_valid"][0]) & (v < c["temp_valid"][1])
         t, v = t[ok], v[ok]
@@ -90,12 +92,12 @@ class Boiler:
         j = np.searchsorted(t, g)
         prev, nxt = t[np.clip(j - 1, 0, len(t) - 1)], t[np.clip(j, 0, len(t) - 1)]
         s[((nxt - prev) > c["max_gap_s"]) | (g < t[0]) | (g > t[-1])] = np.nan
-        dt, dv = series[(node, DEMAND)]
+        dt, dv = series[(name, DEMAND)]
         raw = ffill_at(dt, dv, g)
-        raw = np.where(g < dt[0], np.nan, raw)
+        raw = np.where((g < dt[0]) | ~self.rm.fresh(dt, g), np.nan, raw)
         invalid = raw > 100
         u = np.where(invalid, np.nan, raw / 100.0)
-        sp = ffill_at(*series[(node, SETPOINT)], g) / 100.0 if (node, SETPOINT) in series else np.full(len(g), np.nan)
+        sp = np.where(self.rm.fresh(series[(name, SETPOINT)][0], g), ffill_at(*series[(name, SETPOINT)], g) / 100.0, np.nan) if (name, SETPOINT) in series else np.full(len(g), np.nan)
         wants = (sp - s) >= c["invalid_wants_k"]
         ueff = np.where(invalid, np.where(wants, 1.0, 0.0), u)
         return Room(name, node, s, sp, u, np.where(np.isnan(raw), np.nan, ueff), invalid, int((~invalid & np.isfinite(raw)).sum()), int(invalid.sum()))

@@ -61,7 +61,7 @@ def cfg(tmp_path_factory):
     write(raw, "events", pa.table({"ts": pa.array([e[0] for e in ev], pa.timestamp("us", "UTC")), "kind": [e[1] for e in ev], "node": [e[2] for e in ev], "detail": [e[3] for e in ev]}))
     c = copy.deepcopy(MS.CONFIG)
     c["raw"], c["out"] = str(raw), str(out)
-    c["frame"].update({"rooms": {1: "alpha", 2: "beta"}, "frozen": {}, "air_room": "none"})
+    c["frame"].update({"nodes": {"alpha": 1, "beta": 2}, "frozen": {}})
     c["ladder"].update({"folds": 2, "horizons_h": [1, 6], "max_nfev": 3, "kalman_nfev": 3, "workers": 1, "fit_stride_h": 12, "fit_sample_min": 60, "criterion": {"h_short": 1, "h_long": 6, "rooms_min": 1, "rmse_max": 1.0}})
     c["heatup"]["special_day"] = None
     return c

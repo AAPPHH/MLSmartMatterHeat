@@ -53,6 +53,7 @@ def fake_result(grid, cls, cfg):
 
 def main():
     cfg = copy.deepcopy(CONFIG["window"])
+    cfg["nodes"] = {"wohnzimmer": 5, "schlafzimmer": 6, "bad": 7, "kueche": 8}
     grid = synth_grid(cfg)
     windowml.Grid.load = classmethod(lambda cls, lake, c: grid)
     windowml.evaluate_room = fake_result

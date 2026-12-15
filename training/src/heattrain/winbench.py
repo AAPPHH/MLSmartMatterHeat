@@ -11,8 +11,10 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.ipc as ipc
+from heattrain.thermal import RoomMap, load_meta
 
 MIN = 60_000
 DAY = 24 * 60 * MIN
@@ -139,7 +141,8 @@ class Dump:
         self.lake = lake
         self.dir = Path(cfg["work"]) / "dump"
         self.toml = tomllib.loads(Path(cfg["heatd_toml"]).read_text(encoding="utf-8"))
-        self.nodes = {n: r["name"] for r in self.toml["rooms"] for n in r.get("nodes", [])}
+        self.meta = load_meta(lake.root)
+        self.rm = RoomMap.from_conf(self.toml, self.meta)
 
     def write(self, name, header, rows):
         with open(self.dir / name, "w", newline="") as f:
@@ -149,7 +152,7 @@ class Dump:
 
     def build(self):
         self.dir.mkdir(parents=True, exist_ok=True)
-        ids = ",".join(map(str, self.nodes))
+        ids = ",".join(map(str, sorted({n for m in self.rm.maps for ns in m.values() for n in ns})))
         attrs = ",".join(map(str, self.cfg["trv_attributes"]))
         v = self.lake.view("attribute_reports")
         self.write("trv.csv", ["ms", "node", "attribute", "value"], self.lake.rows(f"select {MS}, try_cast(node as bigint), attribute, coalesce(v_i64::double, v_f64) from {v} where cluster=513 and attribute in ({attrs}) and try_cast(node as bigint) in ({ids}) order by ts"))
@@ -162,6 +165,7 @@ class Dump:
         self.write("labels.csv", ["ms", "room", "source", "device", "window_open", "answer"], self.lake.rows(f"select {MS}, room, source, device, window_open, answer from {v} where source='window' order by ts"))
         v = self.lake.view("events")
         self.write("events.csv", ["ms", "kind", "source", "detail"], self.lake.rows(f"select {MS}, kind, source, detail from {v} where kind='window_episode' order by ts"))
+        (self.dir / "meta.json").write_text(json.dumps(self.meta))
         (self.dir / "config.toml").write_text(Path(self.cfg["heatd_toml"]).read_text(encoding="utf-8"), encoding="utf-8")
         (self.dir / "bundle.json").write_bytes(Path(self.cfg["bundle"]).read_bytes())
 
@@ -170,10 +174,16 @@ class Dump:
         return min(last("trv.csv"), last("air.csv"))
 
     def valves(self):
-        out = {}
+        series = {}
         for r in csv.DictReader(open(self.dir / "trv.csv")):
             if r["attribute"] == "8" and r["value"]:
-                out.setdefault(self.nodes[int(r["node"])], []).append((int(r["ms"]), float(r["value"])))
+                series.setdefault((int(r["node"]), 8), []).append((int(r["ms"]) / 1000.0, float(r["value"])))
+        series = {k: tuple(np.array(x) for x in zip(*v)) for k, v in series.items()}
+        out = {}
+        for room in self.rm.rooms:
+            s = self.rm.stitch(series, 8, self.rm.pieces(room))
+            if s is not None and len(s[0]):
+                out[room] = [(int(round(t * 1000)), float(v)) for t, v in zip(*s)]
         return out
 
 

@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pyarrow.ipc as ipc
 from numpy.lib.stride_tricks import sliding_window_view
-from heattrain.thermal import read_arrows
+from heattrain.thermal import RoomMap, read_arrows
 
 ATTRS = {0: "temp", 8: "valve", 18: "setpoint"}
 
@@ -89,8 +89,9 @@ def lag(x, k):
 
 
 class Grid:
-    def __init__(self, t, rooms, room, shared, cfg):
+    def __init__(self, t, rooms, room, shared, cfg, rm=None):
         self.t, self.rooms, self.room, self.shared, self.cfg = t, rooms, room, shared, cfg
+        self.rm = rm or RoomMap.from_meta([], cfg.get("nodes"), cfg)
         self.cache = {}
         local = t + cfg["utc_offset_min"] * 60
         self.local_hour = (local % 86400) / 3600.0
@@ -109,14 +110,15 @@ class Grid:
     @classmethod
     def load(cls, lake, cfg):
         rooms = list(cfg["rooms"])
-        node_room = {v: k for k, v in cfg["nodes"].items()}
+        rm = RoomMap.load(lake, cfg.get("nodes"), cfg)
         ar = rows(lake, "attribute_reports", ["ts", "node", "cluster", "attribute", "v_i64"], lambda d: (d["ts"], d["node"], d["cluster"], d["attribute"], d["v_i64"]))
         series = {}
         for d in ar:
-            if d["cluster"] == 513 and d["attribute"] in ATTRS and d["v_i64"] is not None and d["node"] in node_room:
+            if d["cluster"] == 513 and d["attribute"] in ATTRS and d["v_i64"] is not None:
                 scale = 1.0 if d["attribute"] == 8 else 0.01
-                series.setdefault((node_room[d["node"]], ATTRS[d["attribute"]]), []).append((epoch(d["ts"]), d["v_i64"] * scale))
-        arr = {k: np.array(sorted(v)).T for k, v in series.items()}
+                series.setdefault((d["node"], ATTRS[d["attribute"]]), []).append((epoch(d["ts"]), d["v_i64"] * scale))
+        series = {k: tuple(np.array(sorted(v)).T) for k, v in series.items()}
+        arr = {(r, a): s for r in rooms for a in ATTRS.values() for s in [rm.stitch(series, a, rm.pieces(r))] if s is not None and len(s[0])}
         t0 = np.ceil(min(arr[(r, "temp")][0][0] for r in rooms) / 60) * 60
         t1 = np.floor(max(arr[(r, "temp")][0][-1] for r in rooms) / 60) * 60
         t = np.arange(t0, t1 + 1, 60.0)
@@ -129,7 +131,7 @@ class Grid:
                 if (r, name) in arr:
                     ts, v = arr[(r, name)]
                     ok = (v >= lo) & (v <= hi)
-                    d[name] = ffill(ts[ok], v[ok], t, cfg["ffill_min"][name] * 60.0) if ok.any() else np.full(len(t), np.nan)
+                    d[name] = np.where(rm.fresh(ts[ok], t) & rm.keep(t), ffill(ts[ok], v[ok], t, cfg["ffill_min"][name] * 60.0), np.nan) if ok.any() else np.full(len(t), np.nan)
                 else:
                     d[name] = np.full(len(t), np.nan)
             d["since_open"] = since_open(d["valve"], cfg["open_valve_pct"])
@@ -140,7 +142,7 @@ class Grid:
         dec = rows(lake, "decisions", ["ts", "room", "rule", "setpoint_new", "applied"], lambda d: (d["ts"], d["room"], d["rule"], d["setpoint_new"], d["applied"]))
         cls.mark_decisions(dec, t, rooms, room, cfg)
         cls.presence(lake, t, rooms, room, shared, cfg)
-        return cls(t, rooms, room, shared, cfg)
+        return cls(t, rooms, room, shared, cfg, rm)
 
     @staticmethod
     def ages(ts, t, cap):
@@ -900,7 +902,7 @@ def window_bundle(config, lake, models_dir, version=None):
     bundle = {"version": version, "kind": "window_room_channels", "horizon_min": c["horizon"], "taus": c["taus"], "feature_names": FEATURE_NAMES, "since_open_cap": c["since_open_cap"], "open_valve_pct": cfg["open_valve_pct"],
               "valve_guard_min": c["valve_guard_min"], "clip": 1e9, "house_clip": rc["house_clip"], "veto_pad_min": c["veto_pad_min"], "threshold": res["threshold"]["house"], "thresholds": res["threshold"], "thresholds_alt": res["threshold_alt"], "merge_min": rc["merge_min"],
               "ffill_min": cfg["ffill_min"], "valid": cfg["valid"], "weather_max_age_min": cfg["weather_max_age_min"],
-              "rooms": {r: {"node": cfg["nodes"][r], "weight": 1.0 if r in ground else 0.0, "coef": coef.tolist(), "intercept": icpt, "sigma": res["sigma"][r]} for r, (coef, icpt, _) in ap.model.items()}}
+              "rooms": {r: {"node": grid.rm.node(r), "weight": 1.0 if r in ground else 0.0, "coef": coef.tolist(), "intercept": icpt, "sigma": res["sigma"][r]} for r, (coef, icpt, _) in ap.model.items()}}
     meta = {"version": version, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "train_from": utc(grid.t[0]).isoformat(), "train_to": utc(grid.t[-1]).isoformat(), "days": len(grid.days), "minutes": len(grid.t), "rows": ap.rows,
             "eval": {"detection": res["detection"], "latency_sum": res["latency_sum"], "thresholds": res["threshold"], "thresholds_alt": res["threshold_alt"], "detection_alt": res["detection_alt"], "weak_channels": res["weak_channels"], "non_gt_alarms": res["extra"], "alarms_per_day": res["alarms_per_day"]},
             "alarms": [{"start_local": a["local"], "minutes": int(a["end"] - a["start"]), "channels": a["channels"], "gt": a["gt"], "in_event": a["in_event"], "reason": a["reason"]} for a in res["alarms"]]}
@@ -916,7 +918,7 @@ def slice_grid(grid, sl):
     for d in room.values():
         d["since_open"] = since_open(d["valve"], grid.cfg["open_valve_pct"])
     shared = {k: v[sl] for k, v in grid.shared.items()}
-    return Grid(grid.t[sl], grid.rooms, room, shared, grid.cfg)
+    return Grid(grid.t[sl], grid.rooms, room, shared, grid.cfg, grid.rm)
 
 
 def stream_run(bundle, grid, sl):
