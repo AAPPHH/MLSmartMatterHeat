@@ -122,3 +122,11 @@ def test_gate_stats_counts_coverage_stale_hours_and_positive_overlap():
     truth = {"absences": {"negative": [[100 * MIN, 200 * MIN]], "away": [[90 * MIN, 200 * MIN]]}, "positives": [{"from": 150 * MIN, "to": 160 * MIN}]}
     s = gate_stats(truth, [(100 * MIN, 130 * MIN), (300 * MIN, 360 * MIN)], {"all": (0, 1000 * MIN)})["all"]
     assert abs(s["neg_covered"] - 0.3) < 1e-9 and abs(s["stale_h"] - 1.0) < 1e-9 and s["pos_gate_min"] == 0
+
+
+def test_episodes_csv_is_read_with_open_end(tmp_path):
+    path = tmp_path / "e.csv"
+    path.write_text("room,from_ms,to_ms,source\nbad,1000,5000,x\nkueche,2000,,x\n")
+    eps = Episodes.from_csv(path, 9000)
+    assert eps.open_at("bad", 1000) and not eps.open_at("bad", 5000)
+    assert eps.open_at("kueche", 8000)

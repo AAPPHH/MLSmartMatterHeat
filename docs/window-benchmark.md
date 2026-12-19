@@ -16,6 +16,10 @@ Variants: `{"name", "kind": "replay", "mode": "v3"|"fusion", "engine": "learned"
 
 Replay environment added for the benchmark: `HEATD_AIRWIN_FROM`, `HEATD_AIRWIN_TO` (UTC minutes), `HEATD_AIRWIN_EPISODES` (writes `room,from_ms,to_ms,source` and returns), `HEATD_AIRWIN_AWAY` (csv of away spans, the replay then sets the per-room away context), `HEATD_AIRWIN_FRESH` (csv of spans where the fusion `away_fresh` flag holds, default equal to away), `HEATD_AIRWIN_BUNDLE` (bundle folder). `HEATD_AIRWIN_SET` also takes the v3 keys `hold_min`, `rearm_min`, `room_z`, `setpoint_guard_min` (config) and `th_<channel>` (set), `ths_<channel>` (scale), `thmin_<channel>` (floor), `th_room_scale`, `house_clip`, `veto_pad_min` (bundle, applied to every nightly bundle).
 
+## Episode variants and PINN detector
+
+`{"name", "kind": "episodes", "path"}` scores a csv `room,from_ms,to_ms,source` written by any external detector with the same Scorer. `python -m heattrain winpinn <config.json>` (needs torch: `uv run --with torch ...`; the config is a winbench config with a `pinn` section merged over `PINN` in `windowpinn.py`, `work` must hold the winbench `dump/`, `labels.json` and `runs/away_*.csv`) fits a physics-residual room model per cross-fit fold (rooms coupled by wall and ceiling conductances, outdoor, valve heat, solar, a small network for the predictable unexplained flux, optional latent hallway temperature), turns the causal windowed ODE residual into a per-room z, calibrates the threshold on out-of-fold normal minutes and writes episode csvs plus veto filters on existing episode csvs.
+
 ## Labels
 
 - Absence (hard negative): union of `watch_state` away runs (by event time) and `presence_leave` to `presence_arrive` spans, minus `phone_presence` present intervals (a phone in the WLAN means home, phone absence alone never means away), runs of at least 30 min. The negative interval starts 10 min after leaving. Every new open alarm that starts inside is false while the user is away.
