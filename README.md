@@ -135,4 +135,4 @@ A token-bearing watch APK must never be attached to a public release; public bui
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE).
+AGPL-3.0-or-later, see [LICENSE](LICENSE).
