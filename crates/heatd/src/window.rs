@@ -999,6 +999,7 @@ impl Windows {
             let physics = fcfg.engine == "physics";
             let inputs = Inputs { trv, pulse: pulse.as_ref().map(|p| (p.chan, if physics { fcfg.physics.pulse_llr } else { tables.alarm_llr })), rates, gain, holding, depressed, phys: physics.then(|| tables.phys_room(&fcfg.physics, room)), balance: if physics { w.air.balance(fcfg, ts_ms) } else { Default::default() }, out_c, valve: if valve.is_finite() { valve / 100.0 } else { f64::NAN }, trv_obs, ts_ms };
             w.fusion.update(fcfg, &tables, &inputs);
+            w.fusion.strength = w.fusion.own;
             if pulse.is_some() && !w.fusion.independent && w.fusion.own < on + 0.5 {
                 w.fusion.set_own(fcfg, (on + 0.5).min(fcfg.logit_max));
             }
@@ -1019,8 +1020,21 @@ impl Windows {
             }
         }
         let owns: HashMap<String, f64> = rooms.iter().map(|r| (r.clone(), self.rooms.get(r).map_or(0.0, |w| w.fusion.own_p()))).collect();
+        let solo: HashMap<String, bool> = rooms.iter().map(|r| (r.clone(), self.rooms.get(r).is_some_and(|w| !w.fusion.independent))).collect();
+        let strength: HashMap<String, f64> = rooms.iter().map(|r| (r.clone(), self.rooms.get(r).map_or(f64::NEG_INFINITY, |w| w.fusion.strength))).collect();
+        let flur: Vec<(f64, Vec<String>)> = config.rooms.iter().filter(|r| r.nodes.is_empty()).map(|l| {
+            let group: Vec<String> = config.neighbours.iter().filter(|n| n.kind == "wall" || n.kind == "open").filter_map(|n| if n.a == l.name { Some(n.b.clone()) } else if n.b == l.name { Some(n.a.clone()) } else { None }).filter(|g| owns.contains_key(g)).collect();
+            let hits = group.iter().filter(|g| (solo[*g] || fcfg.explain_exempt < 0.5) && (1.0 / (1.0 + (-strength[*g]).exp())) >= fcfg.flur_thr).count();
+            (if hits >= fcfg.flur_need { 1.0 } else { 0.0 }, group)
+        }).collect();
         for room in &rooms {
-            let shift = Self::neighbours(config, room).iter().filter_map(|n| owns.get(n)).fold(0.0_f64, |a, b| a.max(*b)) * fcfg.couple_llr;
+            let near = Self::neighbours(config, room);
+            let mut shift = near.iter().filter_map(|n| owns.get(n)).fold(0.0_f64, |a, b| a.max(*b)) * fcfg.couple_llr;
+            if solo[room] || fcfg.explain_exempt < 0.5 {
+                let gap = near.iter().filter_map(|n| strength.get(n)).fold(0.0_f64, |a, b| a.max(*b - strength[room]));
+                shift -= (gap / fcfg.explain_margin.max(1e-6)).clamp(0.0, 1.0) * fcfg.explain_llr;
+                shift -= flur.iter().filter(|(_, g)| g.contains(room)).fold(0.0_f64, |a, (p, _)| a.max(*p)) * fcfg.flur_llr;
+            }
             self.rooms.entry(room.clone()).or_default().fusion.set_couple(shift);
         }
         let mut events = Vec::new();

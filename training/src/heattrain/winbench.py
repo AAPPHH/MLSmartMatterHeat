@@ -1,3 +1,4 @@
+import bisect
 import csv
 import hashlib
 import json
@@ -47,6 +48,7 @@ CONFIG = {
     "bundles_dir": None,
     "bundle_edge_utc": "04:00",
     "production_baseline": "heatd",
+    "gates": {},
     "variants": [
         {"name": "v3_logged", "kind": "live"},
         {"name": "fusion_logged_shadow", "kind": "live_shadow"},
@@ -244,6 +246,29 @@ class Truth:
         base = away + [(s + a["guard_min"] * MIN, e) for s, e in legs]
         return subtract(self.join(base), phone_home)
 
+    def causal_gate(self, g, ev, lo, end):
+        legs = sorted((ms, k in self.cfg["absence"]["leave_kinds"]) for ms, k, _ in ev if k in self.cfg["absence"]["leave_kinds"] + self.cfg["absence"]["arrive_kinds"])
+        phone = sorted((ms, bool(d.get("present"))) for ms, k, d in ev if k == "phone_presence")
+        live = sorted((d.get("received_ts") // 1000 if d.get("received_ts") else ms) for ms, k, d in ev if k == "watch_state" and d.get("device") and not d.get("queued"))
+        last = lambda seq, key, t: seq[i - 1] if (i := bisect.bisect_right(seq, t, key=key)) else None
+        spans, start = [], None
+        for t in range(lo // MIN * MIN, end, MIN):
+            leg, ph, lv = last(legs, lambda x: x[0], t), last(phone, lambda x: x[0], t), last(live, lambda x: x, t)
+            home = ph is not None and ph[1]
+            ev_leave = g.get("guard_min") is not None and leg is not None and leg[1] and g["guard_min"] * MIN <= t - leg[0] <= g.get("hold_max_min", 1e9) * MIN
+            silent = lv is None or t - lv >= g.get("silent_min", 0) * MIN
+            ev_phone = g.get("phone_min") is not None and ph is not None and not ph[1] and t - ph[0] >= g["phone_min"] * MIN and silent and t - ph[0] <= g.get("hold_max_min", 1e9) * MIN
+            ev_watch = g.get("watch_min") is not None and lv is not None and t - lv >= g["watch_min"] * MIN
+            on = (ev_leave or ev_phone or ev_watch) and not home
+            if on and start is None:
+                start = t
+            if not on and start is not None:
+                spans.append((start, t))
+                start = None
+        if start is not None:
+            spans.append((start, end))
+        return spans
+
     def absences(self):
         a = self.cfg["absence"]
         ev = self.events(["watch_state", "presence_leave", "presence_arrive", "phone_presence"])
@@ -263,7 +288,8 @@ class Truth:
         runs = [r for r in subtract(merged, phone_home) if r[1] - r[0] >= a["min_min"] * MIN]
         padded = [(s + a["pad_min"] * MIN, e) for s, e in runs if e - s - a["pad_min"] * MIN > 0]
         heatd, heatd_fresh = self.heatd_gate(self.hi)
-        return {"signal_gate": self.signal_gate(ev, leave_runs, phone_home, self.hi), "heatd": heatd, "heatd_fresh": heatd_fresh, "watch_runs": watch_runs, "leave_runs": leave_runs, "phone_home": phone_home, "phone_gone": phone_gone, "away": runs, "negative": padded}
+        gates = {n: self.causal_gate(g, ev, self.lo, self.hi) for n, g in self.cfg["gates"].items()}
+        return {**gates, "signal_gate": self.signal_gate(ev, leave_runs, phone_home, self.hi), "heatd": heatd, "heatd_fresh": heatd_fresh, "watch_runs": watch_runs, "leave_runs": leave_runs, "phone_home": phone_home, "phone_gone": phone_gone, "away": runs, "negative": padded}
 
     def answers(self):
         v = self.lake.view("labels")
@@ -430,7 +456,7 @@ class Replays:
         self.runs = self.work / "runs"
         self.runs.mkdir(exist_ok=True)
         self.away, self.fresh = {}, {}
-        for mode, key, fkey in (("oracle", "away", None), ("signal_gate", "signal_gate", None), ("heatd", "heatd", "heatd_fresh")):
+        for mode, key, fkey in [("oracle", "away", None), ("signal_gate", "signal_gate", None), ("heatd", "heatd", "heatd_fresh")] + [(n, n, None) for n in cfg["gates"]]:
             for store, name, k in ((self.away, "away", key), (self.fresh, "fresh", fkey)):
                 if k:
                     path = self.runs / f"{name}_{mode}.csv"
@@ -575,6 +601,20 @@ def fidelity(live, replay, tol_min, rooms, since):
     return out
 
 
+def span_min(a, b):
+    return sum(max(0, min(x1, y1) - max(x0, y0)) for x0, x1 in a for y0, y1 in b) / MIN
+
+
+def gate_stats(truth, spans, splits):
+    ab, out = truth["absences"], {}
+    for n, (lo, hi) in splits.items():
+        g = clip(spans, lo, hi)
+        neg, away = clip(ab["negative"], lo, hi), clip(ab["away"], lo, hi)
+        pos = [(p["from"], p["to"]) for p in truth["positives"] if lo <= p["from"] < hi]
+        out[n] = {"gate_h": span_min(g, [(lo, hi)]) / 60, "neg_covered": span_min(g, neg) / max(span_min(neg, [(lo, hi)]), 1e-9), "stale_h": (span_min(g, [(lo, hi)]) - span_min(g, away)) / 60, "pos_gate_min": span_min(g, pos)}
+    return out
+
+
 def fmt(x, nd=2):
     if x is None:
         return "-"
@@ -596,6 +636,10 @@ def report(results, fid, truth, scorer, path, cfg):
             s = results[n]["splits"][split]
             lines.append(f"| {mark(n)} | " + " | ".join(fmt(s[c[0]], 1 if c[0] in ("frost_min", "false_off_min", "false_valve_min", "absence_hours") else 2) for c in cols) + " |")
         lines.append("")
+    gated = [n for n in names if "gate" in results[n]]
+    for split in ("all", "train", "holdout"):
+        lines += [f"## gate quality {split} (neg covered = share of padded absence minutes inside the gate, stale h = gate hours outside any absence, pos gate min = gate minutes inside positive label spans)", "", "| variant | gate h | neg covered | stale h | pos gate min |", "|---|---|---|---|---|"]
+        lines += [f"| {mark(n)} | {fmt(results[n]['gate'][split]['gate_h'], 1)} | {fmt(results[n]['gate'][split]['neg_covered'])} | {fmt(results[n]['gate'][split]['stale_h'], 1)} | {fmt(results[n]['gate'][split]['pos_gate_min'], 1)} |" for n in gated] + [""]
     lines += ["## replay fidelity (v3 replay vs logged v3, start within tolerance)", "", "| variant | scope | live | replay | matched | recall | precision | shift med min | minute jaccard |", "|---|---|---|---|---|---|---|---|---|"]
     for n, f in fid.items():
         for room, x in f.items():
@@ -635,6 +679,9 @@ def run_winbench(path):
     for v in cfg["variants"]:
         eps[v["name"]] = replays.live(lake, v) if v["kind"].startswith("live") else Episodes.from_csv(replays.runs / f"{v['name']}.csv", hi)
         results[v["name"]] = scorer.run(eps[v["name"]], since_ms(cfg, v))
+    for v in cfg["variants"]:
+        if v.get("away") in truth["absences"]:
+            results[v["name"]]["gate"] = gate_stats(truth, truth["absences"][v["away"]], scorer.splits)
     for v in cfg["variants"]:
         if v.get("fidelity"):
             ref = next(x for x in cfg["variants"] if x["name"] == v["fidelity"])
